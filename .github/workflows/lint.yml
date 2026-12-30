@@ -1,0 +1,22 @@
+name: lint
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Run 8-gate sanitization and repository artifact check
+        run: bash scripts/check_sanitization.sh
+      - name: Check CMake source layout
+        run: |
+          test -f CMakeLists.txt
+          test -f kernels/CMakeLists.txt
+          if grep -rnE '(/data/|/mnt/|/home/)' CMakeLists.txt kernels/CMakeLists.txt; then
+            echo "Found hardcoded absolute local path in CMakeLists.txt"
+            exit 1
+          fi
