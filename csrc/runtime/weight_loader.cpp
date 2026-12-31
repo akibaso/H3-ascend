@@ -1,7 +1,10 @@
 #include "weight_loader.h"
 
+#include <array>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -9,23 +12,45 @@
 
 namespace h3 {
 
-uint32_t h3_crc32(const void* data, size_t len, uint32_t init) {
-    static uint32_t table[256];
-    static bool ready = false;
-    if (!ready) {
-        for (uint32_t i = 0; i < 256; ++i) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; ++k) {
-                c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
-            }
-            table[i] = c;
+namespace {
+
+constexpr std::array<uint32_t, 256> make_crc32_table() noexcept {
+    std::array<uint32_t, 256> t{};
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; ++k) {
+            c = (c & 1U) ? (0xEDB88320U ^ (c >> 1)) : (c >> 1);
         }
-        ready = true;
+        t[i] = c;
     }
+    return t;
+}
+
+constexpr std::array<uint32_t, 256> kCrc32Table = make_crc32_table();
+
+inline uint64_t dtype_elem_bytes(uint32_t dt) noexcept {
+    switch (static_cast<H3DType>(dt)) {
+        case H3DType::F32:
+        case H3DType::I32:
+            return 4;
+        case H3DType::F16:
+        case H3DType::BF16:
+            return 2;
+        case H3DType::I8:
+        case H3DType::U8:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+} // namespace
+
+uint32_t h3_crc32(const void* data, size_t len, uint32_t init) {
     const auto* p = static_cast<const uint8_t*>(data);
     uint32_t crc = init ^ 0xFFFFFFFFU;
     for (size_t i = 0; i < len; ++i) {
-        crc = table[(crc ^ p[i]) & 0xFFU] ^ (crc >> 8);
+        crc = kCrc32Table[(crc ^ p[i]) & 0xFFU] ^ (crc >> 8);
     }
     return crc ^ 0xFFFFFFFFU;
 }
@@ -50,18 +75,26 @@ void WeightLoader::close() {
 
 bool WeightLoader::open(const std::string& path, bool verify_payloads) {
     close();
+    if (!verify_payloads) {
+        const char* env_crc = std::getenv("H3_VERIFY_WEIGHTS_CRC");
+        if (env_crc && std::strcmp(env_crc, "1") == 0) {
+            verify_payloads = true;
+        }
+    }
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) {
         last_err_ = "Failed to open " + path;
         return false;
     }
     struct stat st{};
-    if (fstat(fd_, &st) != 0 || static_cast<size_t>(st.st_size) < sizeof(H3BinHeader)) {
+    if (fstat(fd_, &st) != 0 || st.st_size < 0 ||
+        static_cast<uint64_t>(st.st_size) < sizeof(H3BinHeader)) {
         last_err_ = "Invalid or truncated .h3bin file: " + path;
         close();
         return false;
     }
     file_size_ = static_cast<size_t>(st.st_size);
+    (void)posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);
     base_ = mmap(nullptr, file_size_, PROT_READ, MAP_PRIVATE, fd_, 0);
     if (base_ == MAP_FAILED) {
         base_ = nullptr;
@@ -69,6 +102,7 @@ bool WeightLoader::open(const std::string& path, bool verify_payloads) {
         close();
         return false;
     }
+    (void)madvise(base_, file_size_, MADV_SEQUENTIAL);
 
     const auto* bytes = static_cast<const uint8_t*>(base_);
     H3BinHeader hdr{};
@@ -91,7 +125,11 @@ bool WeightLoader::open(const std::string& path, bool verify_payloads) {
         close();
         return false;
     }
-    if (hdr.index_offset + hdr.index_bytes > file_size_ ||
+    // Overflow-safe bounds validation (CWE-190): use subtraction instead of addition.
+    if (hdr.index_offset > file_size_ ||
+        hdr.index_bytes > file_size_ - hdr.index_offset ||
+        hdr.data_offset > file_size_ ||
+        static_cast<uint64_t>(hdr.num_tensors) > file_size_ / sizeof(H3BinTensorDesc) ||
         hdr.index_bytes != static_cast<uint64_t>(hdr.num_tensors) * sizeof(H3BinTensorDesc)) {
         last_err_ = "Corrupt index range in header";
         close();
@@ -108,14 +146,80 @@ bool WeightLoader::open(const std::string& path, bool verify_payloads) {
     index_.reserve(hdr.num_tensors);
     for (uint32_t i = 0; i < hdr.num_tensors; ++i) {
         H3BinTensorDesc desc{};
-        std::memcpy(&desc, bytes + hdr.index_offset + i * sizeof(H3BinTensorDesc), sizeof(desc));
-        if (desc.data_offset + desc.data_bytes > file_size_) {
-            last_err_ = "Tensor payload out of bounds: " + std::string(desc.name);
+        std::memcpy(&desc, bytes + hdr.index_offset + static_cast<size_t>(i) * sizeof(H3BinTensorDesc),
+                    sizeof(desc));
+
+        // Bounded name extraction before any error formatting (CWE-125).
+        const size_t name_len = strnlen(desc.name, sizeof(desc.name));
+        if (name_len == 0) {
+            last_err_ = "Empty tensor name at index " + std::to_string(i);
             close();
             return false;
         }
+        std::string tname(desc.name, name_len);
+
+        // Overflow-safe payload bounds check (CWE-190).
+        if (desc.data_offset > file_size_ || desc.data_bytes > file_size_ - desc.data_offset) {
+            last_err_ = "Tensor payload out of bounds: " + tname;
+            close();
+            return false;
+        }
+
+        // Strict dtype, format, ndim, shape, and byte-size consistency checks (H4).
+        const uint64_t elem_bytes = dtype_elem_bytes(desc.dtype);
+        if (elem_bytes == 0) {
+            last_err_ = "Invalid tensor dtype for " + tname;
+            close();
+            return false;
+        }
+        if (desc.format > static_cast<uint32_t>(H3Format::FRACTAL_NZ_B)) {
+            last_err_ = "Invalid tensor format for " + tname;
+            close();
+            return false;
+        }
+        if (desc.ndim > 4) {
+            last_err_ = "Invalid tensor ndim (>4) for " + tname;
+            close();
+            return false;
+        }
+        uint64_t numel = 1;
+        for (uint32_t d = 0; d < desc.ndim; ++d) {
+            if (desc.shape[d] < 0) {
+                last_err_ = "Negative tensor shape dim for " + tname;
+                close();
+                return false;
+            }
+            const uint64_t dim = static_cast<uint64_t>(desc.shape[d]);
+            if (dim > 0 && numel > std::numeric_limits<uint64_t>::max() / dim) {
+                last_err_ = "Tensor shape numel overflow for " + tname;
+                close();
+                return false;
+            }
+            numel *= dim;
+        }
+        if (numel > std::numeric_limits<uint64_t>::max() / elem_bytes) {
+            last_err_ = "Tensor byte size overflow for " + tname;
+            close();
+            return false;
+        }
+        const uint64_t expected_bytes = numel * elem_bytes;
+        if (static_cast<H3Format>(desc.format) == H3Format::FRACTAL_NZ_B) {
+            if (static_cast<H3DType>(desc.dtype) != H3DType::I8 || desc.ndim != 2 ||
+                (desc.shape[0] % 16) != 0 || (desc.shape[1] % 32) != 0) {
+                last_err_ = "Invalid FRACTAL_NZ_B metadata for " + tname;
+                close();
+                return false;
+            }
+        }
+        if (desc.data_bytes != expected_bytes) {
+            last_err_ = "Tensor byte count mismatch for " + tname + ": header=" +
+                        std::to_string(desc.data_bytes) + " expected=" + std::to_string(expected_bytes);
+            close();
+            return false;
+        }
+
         H3TensorView tv;
-        tv.name = std::string(desc.name, strnlen(desc.name, sizeof(desc.name)));
+        tv.name = std::move(tname);
         tv.dtype = static_cast<H3DType>(desc.dtype);
         tv.format = static_cast<H3Format>(desc.format);
         tv.ndim = desc.ndim;

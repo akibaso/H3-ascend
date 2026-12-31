@@ -57,7 +57,16 @@ static aclTensor* make_nz_b_int8(void* ptr, int64_t N, int64_t K) {
     return aclCreateTensor(view, 2, ACL_INT8, strides, 0, ACL_FORMAT_FRACTAL_NZ, storage, 4, ptr);
 }
 
-LinearRunner::LinearRunner(AclEnv& env, OpCache& cache) : env_(env), cache_(cache) {}
+LinearRunner::LinearRunner(AclEnv& env, OpCache& cache) : env_(env), cache_(cache) {
+    auto tok = env_.alive_token();
+    cache_.set_evict_sync([&env = env_, tok](int32_t die_id) {
+        auto sp = tok.lock();
+        if (sp && sp->load(std::memory_order_acquire) &&
+            env.is_initialized() && die_id >= 0 && die_id < env.num_dies()) {
+            env.die(die_id).sync_compute();
+        }
+    });
+}
 
 int64_t LinearRunner::select_m_tile(int64_t M, int64_t K, int64_t /*N*/) {
     if (K >= 10240) {
@@ -90,7 +99,7 @@ void LinearRunner::quant_matmul_nz_b(
         const auto* xs_sl = static_cast<const uint8_t*>(x_scale_f32) + static_cast<size_t>(m0) * sizeof(float);
         auto* out_sl = static_cast<uint8_t*>(out_f16) + static_cast<size_t>(m0) * static_cast<size_t>(w.N) * 2ULL;
 
-        std::lock_guard<std::mutex> lk(g_opapi_mutex());
+        std::lock_guard<std::mutex> dlk(g_die_opapi_mutex(die_id));
         dc.set_current();
 
         OpCacheKey key{die_id, static_cast<uint32_t>(OpKind::QMM_V4_NZ_B), 0, mt, w.K, w.N, 0};
@@ -111,6 +120,8 @@ void LinearRunner::quant_matmul_nz_b(
             continue;
         }
 
+        std::lock_guard<std::mutex> glk(g_opapi_mutex());
+        dc.set_current();
         auto ne = std::make_shared<OpCacheEntry>();
         ne->inputs.push_back(make_nd_2d(const_cast<uint8_t*>(xi_sl), ACL_INT8, mt, w.K));
         ne->inputs.push_back(make_nz_b_int8(const_cast<void*>(w.w_nz_i8), w.N, w.K));
@@ -173,7 +184,7 @@ void LinearRunner::mm_fp16(
     bool out_fp32) {
     if (M <= 0 || K <= 0 || N <= 0) return;
     auto& dc = env_.die(die_id);
-    std::lock_guard<std::mutex> lk(g_opapi_mutex());
+    std::lock_guard<std::mutex> dlk(g_die_opapi_mutex(die_id));
     dc.set_current();
 
     const uint32_t flags = (trans_b ? 1U : 0U) | (out_fp32 ? 2U : 0U);
@@ -192,6 +203,8 @@ void LinearRunner::mm_fp16(
         return;
     }
 
+    std::lock_guard<std::mutex> glk(g_opapi_mutex());
+    dc.set_current();
     auto ne = std::make_shared<OpCacheEntry>();
     ne->inputs.push_back(make_nd_2d(const_cast<void*>(a_f16), ACL_FLOAT16, M, K));
     ne->inputs.push_back(trans_b

@@ -48,10 +48,10 @@ set(H3_INCLUDE_DIRS
     ${CANN_ROOT}/include/aclnnop
 )
 
-# ---- Ascend C fused kernels (K1-K6) ----
+# ---- Ascend C fused kernels (K1-K8: ConvRot/AdaLN/RoPE/Audio + K7 H3FlashAttn2 + K8 H3SageAttn) ----
 add_subdirectory(kernels)
 
-# ---- Core ACL/CANN runtime (NZ-B QMM_V4, PFA_V3, SP-2 SDMA, .h3bin mmap loader) ----
+# ---- Core ACL/CANN runtime (NZ-B QMM_V4, K7 H3FlashAttn2 / PFA_V3, SP-2 SDMA, .h3bin mmap loader) ----
 add_library(h3_runtime SHARED
     csrc/runtime/acl_env.cpp
     csrc/runtime/op_cache.cpp
@@ -114,3 +114,13 @@ add_executable(test_m2_te_vae tests/test_m2_te_vae.cpp)
 target_include_directories(test_m2_te_vae PRIVATE ${H3_INCLUDE_DIRS})
 target_link_libraries(test_m2_te_vae PRIVATE h3_m2 h3_runtime)
 target_compile_options(test_m2_te_vae PRIVATE ${H3_COMMON_CXX_FLAGS})
+
+add_executable(test_p0_fixes tests/test_p0_fixes.cpp)
+target_include_directories(test_p0_fixes PRIVATE ${H3_INCLUDE_DIRS})
+target_link_libraries(test_p0_fixes PRIVATE h3_m2 h3_runtime)
+target_compile_options(test_p0_fixes PRIVATE ${H3_COMMON_CXX_FLAGS})
+
+add_executable(test_h3_flash_attn2 tests/test_h3_flash_attn2.cpp)
+target_include_directories(test_h3_flash_attn2 PRIVATE ${H3_INCLUDE_DIRS})
+target_link_libraries(test_h3_flash_attn2 PRIVATE h3_runtime)
+target_compile_options(test_h3_flash_attn2 PRIVATE ${H3_COMMON_CXX_FLAGS})

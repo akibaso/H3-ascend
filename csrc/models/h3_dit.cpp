@@ -3,11 +3,10 @@
 // Numerical stability note (exact zero-overhead residual scaling):
 // MiniMax-H3's residual stream x and late-block mlp.fc2 outputs exhibit
 // massive activations up to ~6.8e5 (block 49), exceeding FP16 max (65504).
-// We store the residual stream scaled by inv_s = 1/64 (exact power of two):
-//   - Initial packed sequence h is divided by 64 before Block 0.
-//   - attn.out_proj and mlp.fc2 weight_scale are multiplied by inv_s once at
-//     upload time (in FP32), so QMM_V4 outputs op*inv_s and fc2*inv_s directly
-//     in FP16 (max ~7.2k << 65504).
+// We store the residual stream scaled by inv_s = 1/256 (exact power of two):
+//   - Initial packed sequence h is divided by 256 before Block 0.
+//   - attn.out_proj and mlp.fc2 weight_scale are multiplied by inv_s (with 32x V compensation on out_proj)
+//     once at upload time (in FP32), so QMM_V4 outputs op*inv_s and fc2*inv_s directly in FP16.
 //   - h3_gated_residual computes x*inv_s + (y*inv_s)*gate = (x + y*gate)*inv_s
 //     with unmodified mod_table.
 //   - h3_adaln_modulate receives eps_scaled = eps * inv_s^2, so RMSNorm is
@@ -28,11 +27,15 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -76,7 +79,7 @@ std::vector<double> build_shifted_sigmas(int32_t steps, double shift) {
 
 namespace {
 
-// Exact IEEE-754 FP32 -> FP16 round-to-nearest-even with finite clamp (±65504).
+// Exact IEEE-754 FP32 -> FP16 round-to-nearest-even (preserves NaN/Inf, clamps finite overflow to ±65504).
 inline uint16_t f32_to_f16_bits(float v) {
     uint32_t u;
     std::memcpy(&u, &v, 4);
@@ -85,7 +88,7 @@ inline uint16_t f32_to_f16_bits(float v) {
     uint32_t mant = u & 0x7FFFFFu;
     if (exp == 128) {
         if (mant != 0) return (uint16_t)(sign | 0x7E00u);  // preserve NaN
-        return (uint16_t)(sign | 0x7BFFu);                 // clamp Inf to ±65504
+        return (uint16_t)(sign | 0x7C00u);                 // preserve ±Inf
     }
     if (exp > 15) return (uint16_t)(sign | 0x7BFFu);       // clamp overflow to ±65504
     if (exp < -14) {
@@ -430,14 +433,249 @@ PackedLayout PackedLayout::build(int32_t text_len, int32_t latent_t, int32_t lat
     return L;
 }
 
+// Persistent 2-die worker pool: eliminates per-block std::thread spawn/join overhead
+// across all 50 DiT layers and parallelizes weight/LoRA H2D uploads across both dies.
+class DieWorkerPool {
+public:
+    DieWorkerPool() = default;
+    ~DieWorkerPool() { stop(); }
+
+    DieWorkerPool(const DieWorkerPool&) = delete;
+    DieWorkerPool& operator=(const DieWorkerPool&) = delete;
+
+    void start() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (started_) return;
+        stop_ = false;
+        started_ = true;
+        for (int i = 0; i < 2; ++i) {
+            workers_[i] = std::thread([this, i]() { loop(i); });
+        }
+    }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!started_) return;
+            stop_ = true;
+            gen_++;
+        }
+        cv_start_.notify_all();
+        for (int i = 0; i < 2; ++i) {
+            if (workers_[i].joinable()) workers_[i].join();
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        started_ = false;
+        stop_ = false;
+    }
+
+    void run_both(const std::function<void()>& fn0, const std::function<void()>& fn1) {
+        if (!started_) start();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            tasks_[0] = &fn0;
+            tasks_[1] = &fn1;
+            errs_[0] = nullptr;
+            errs_[1] = nullptr;
+            done_count_ = 0;
+            gen_++;
+        }
+        cv_start_.notify_all();
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [this]() { return done_count_ == 2; });
+            tasks_[0] = nullptr;
+            tasks_[1] = nullptr;
+        }
+        if (errs_[0]) std::rethrow_exception(errs_[0]);
+        if (errs_[1]) std::rethrow_exception(errs_[1]);
+    }
+
+private:
+    void loop(int idx) {
+        uint64_t my_gen = 0;
+        for (;;) {
+            const std::function<void()>* fn = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_start_.wait(lk, [this, my_gen]() { return gen_ != my_gen; });
+                if (stop_) return;
+                my_gen = gen_;
+                fn = tasks_[idx];
+            }
+            std::exception_ptr ep = nullptr;
+            try {
+                if (fn) (*fn)();
+            } catch (...) {
+                ep = std::current_exception();
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                errs_[idx] = ep;
+                if (++done_count_ == 2) cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    std::thread workers_[2];
+    const std::function<void()>* tasks_[2] = {nullptr, nullptr};
+    std::exception_ptr errs_[2] = {nullptr, nullptr};
+    uint64_t gen_ = 0;
+    int done_count_ = 0;
+    bool started_ = false;
+    bool stop_ = false;
+};
+
+struct SparseAttnConfig {
+    bool enabled = false;
+    int32_t window_t = 4;      // local temporal radius (latent frames)
+    int32_t stride_t = 4;      // strided global anchor frame period
+    int32_t dense_head = 3;    // first N blocks stay 100% dense
+    int32_t dense_tail = 2;    // last N blocks stay 100% dense
+};
+
+SparseAttnConfig read_sparse_config() {
+    SparseAttnConfig c;
+    auto parse_int = [](const char* k, int32_t def) -> int32_t {
+        const char* v = std::getenv(k);
+        if (!v || !*v) return def;
+        return std::atoi(v);
+    };
+    c.enabled = (parse_int("H3_SPARSE_ATTN", 0) != 0);
+    c.window_t = std::max<int32_t>(0, parse_int("H3_SPARSE_WINDOW_T", 3));
+    c.stride_t = std::max<int32_t>(1, parse_int("H3_SPARSE_STRIDE_T", 8));
+    c.dense_head = std::max<int32_t>(0, parse_int("H3_SPARSE_DENSE_HEAD", 3));
+    c.dense_tail = std::max<int32_t>(0, parse_int("H3_SPARSE_DENSE_TAIL", 2));
+    return c;
+}
+
+int32_t read_taylor_mode() {
+    const char* v = std::getenv("H3_TAYLOR_MODE");
+    if (!v || !*v) return 0;
+    return std::atoi(v);
+}
+
+// Build 3D Spatio-Temporal Block-Sparse attention mask [H, nQ_local, nK_full] uint8
+// for H3FlashAttn2 (BQ=64, BK=128). Always keeps text, ref, audio, and boundary frames
+// 100% dense, plus video local temporal window + strided global frames + spatial colocation.
+void build_3d_sparse_block_mask(
+    const PackedLayout& layout,
+    int32_t q_offset, int32_t Sq, int32_t Skv, int32_t H,
+    const SparseAttnConfig& cfg,
+    std::vector<uint8_t>& out_mask,
+    double* keep_ratio_out = nullptr)
+{
+    constexpr int32_t BQ = 64;
+    constexpr int32_t BK = 128;
+    const int32_t nQ = (Sq + BQ - 1) / BQ;
+    const int32_t nK = (Skv + BK - 1) / BK;
+    const int32_t S = layout.seq_len;
+    const int32_t h_p = layout.latent_h / 2;
+    const int32_t w_p = layout.latent_w / 2;
+    const int32_t frame_rows = h_p * w_p;
+    const int32_t T = layout.latent_t;
+
+    std::vector<uint8_t> tok_global((size_t)S, 1);
+    std::vector<int32_t> tok_t((size_t)S, -1);
+    std::vector<int32_t> tok_h((size_t)S, -1);
+    std::vector<int32_t> tok_w((size_t)S, -1);
+
+    for (const auto& seg : layout.segments) {
+        if (seg.kind == "video" && frame_rows > 0) {
+            for (int32_t i = seg.start; i < seg.stop; ++i) {
+                int32_t loc = i - seg.start;
+                int32_t t = loc / frame_rows;
+                int32_t rem = loc % frame_rows;
+                int32_t ph = rem / w_p;
+                int32_t pw = rem % w_p;
+                tok_t[i] = t;
+                tok_h[i] = ph;
+                tok_w[i] = pw;
+                // Anchor boundary frames (t==0 and t==T-1) stay global.
+                tok_global[i] = (t == 0 || t == T - 1) ? 1 : 0;
+            }
+        }
+    }
+
+    struct TileBox {
+        bool has_global = false;
+        bool has_strided = false;
+        int32_t t_min = 1e9, t_max = -1;
+        int32_t h_min = 1e9, h_max = -1;
+        int32_t w_min = 1e9, w_max = -1;
+    };
+
+    auto build_boxes = [&](int32_t base_off, int32_t len, int32_t B) {
+        int32_t nB = (len + B - 1) / B;
+        std::vector<TileBox> boxes((size_t)nB);
+        for (int32_t bi = 0; bi < nB; ++bi) {
+            int32_t st = base_off + bi * B;
+            int32_t en = std::min<int32_t>(base_off + len, st + B);
+            auto& bx = boxes[bi];
+            for (int32_t i = st; i < en; ++i) {
+                if (tok_global[i]) {
+                    bx.has_global = true;
+                } else {
+                    int32_t t = tok_t[i];
+                    if ((t % cfg.stride_t) == 0) bx.has_strided = true;
+                    if (t < bx.t_min) bx.t_min = t;
+                    if (t > bx.t_max) bx.t_max = t;
+                    if (tok_h[i] < bx.h_min) bx.h_min = tok_h[i];
+                    if (tok_h[i] > bx.h_max) bx.h_max = tok_h[i];
+                    if (tok_w[i] < bx.w_min) bx.w_min = tok_w[i];
+                    if (tok_w[i] > bx.w_max) bx.w_max = tok_w[i];
+                }
+            }
+        }
+        return boxes;
+    };
+
+    auto q_boxes = build_boxes(q_offset, Sq, BQ);
+    auto k_boxes = build_boxes(0, Skv, BK);
+
+    const size_t plane = (size_t)nQ * (size_t)nK;
+    std::vector<uint8_t> base_mask(plane, 0);
+    size_t kept = 0;
+    for (int32_t qt = 0; qt < nQ; ++qt) {
+        const auto& qb = q_boxes[qt];
+        for (int32_t kt = 0; kt < nK; ++kt) {
+            const auto& kb = k_boxes[kt];
+            bool keep = qb.has_global || kb.has_global || kb.has_strided;
+            if (!keep && qb.t_min <= qb.t_max && kb.t_min <= kb.t_max) {
+                // Local temporal window (text/ref/audio/boundary frames stay 100% global)
+                if (qb.t_max + cfg.window_t >= kb.t_min &&
+                    kb.t_max + cfg.window_t >= qb.t_min) {
+                    keep = true;
+                }
+            }
+            if (keep) {
+                base_mask[(size_t)qt * nK + kt] = 1;
+                kept++;
+            }
+        }
+    }
+    if (keep_ratio_out) {
+        *keep_ratio_out = (plane > 0) ? ((double)kept / (double)plane) : 1.0;
+    }
+
+    out_mask.resize((size_t)H * plane);
+    for (int32_t h = 0; h < H; ++h) {
+        std::memcpy(out_mask.data() + (size_t)h * plane, base_mask.data(), plane);
+    }
+}
+
 // ============================ Engine Impl ============================
 struct H3DiTEngine::Impl {
     WeightLoader loader;
     AclEnv env;
-    OpCache cache{512};
+    OpCache cache{2048};
     std::unique_ptr<P2PComm> p2p;
     std::unique_ptr<LinearRunner> lin;
     std::unique_ptr<AttentionRunner> attn;
+    DieWorkerPool pool;
     bool sp2 = false;
     bool env_ready = false;
     size_t weight_bytes_die0 = 0;
@@ -469,7 +707,7 @@ struct H3DiTEngine::Impl {
     std::vector<std::map<std::string, LoraPair>> lora_dies;
     std::vector<std::vector<void*>> lora_allocs;
     std::vector<void*> lora_gate_one_3584;
-    std::vector<void*> lora_gate_inv64_5376;
+    std::vector<void*> lora_gate_inv_res_5376;
     std::vector<void*> lora_gate_outproj_5376;
 
     // Reusable per-step scratch buffers per die (avoids malloc churn across 8 steps).
@@ -477,15 +715,41 @@ struct H3DiTEngine::Impl {
         int32_t cap_M = 0;
         int32_t cap_S = 0;
         int32_t cap_Nt = 0;
+        int32_t mod_slots = 0;
+        size_t sparse_mask_bytes = 0;
         void *x = nullptr, *h = nullptr, *scratch = nullptr;
         void *q = nullptr, *scale = nullptr;
         void *qb = nullptr, *kb = nullptr, *vb = nullptr, *ob = nullptr;
         void *k_full = nullptr, *v_full = nullptr;
         void *mod_table = nullptr, *ridx = nullptr, *cs = nullptr;
         void *lora_mid = nullptr, *lora_delta = nullptr;
+        void *sparse_mask = nullptr;
         bool has_lora_scratch = false;
     };
     std::vector<DieScratch> step_bufs;
+
+    // Optional TaylorSeer trunk-delta cache (host-resident -> ZERO extra NPU HBM!).
+    struct TaylorState {
+        int32_t mode = 0;
+        int32_t step_idx = -1;
+        int32_t total_steps = 0;
+        int32_t captured_count = 0;
+        float sigma_prev = 0.0f;
+        float sigma_last = 0.0f;
+        std::vector<std::vector<float>> delta_prev; // [die][M * kHidden]
+        std::vector<std::vector<float>> delta_last; // [die][M * kHidden]
+        void reset(int32_t m, int32_t steps, int ndies) {
+            mode = m;
+            step_idx = -1;
+            total_steps = steps;
+            captured_count = 0;
+            sigma_prev = 0.0f;
+            sigma_last = 0.0f;
+            delta_prev.assign((size_t)ndies, {});
+            delta_last.assign((size_t)ndies, {});
+        }
+    } taylor;
+    bool sparse_logged = false;
 
     // Die-0 tiny constant tables for TokenRefiner (identity norm & gate=1 residual).
     void* norm_id_table_d0 = nullptr;  // [1, 2, 5376] zeros FP16
@@ -502,7 +766,10 @@ struct H3DiTEngine::Impl {
     std::array<HostAdaln, kNumLayers> blk_adaln;
     HostAdaln final_adaln;
 
-    ~Impl() { release_device_resources(); }
+    ~Impl() {
+        pool.stop();
+        release_device_resources();
+    }
 
     void free_step_bufs() {
         if (!env_ready) return;
@@ -510,10 +777,37 @@ struct H3DiTEngine::Impl {
             auto& b = step_bufs[d];
             for (void* p : {b.x, b.h, b.scratch, b.q, b.scale, b.qb, b.kb, b.vb, b.ob,
                             b.k_full, b.v_full, b.mod_table, b.ridx, b.cs,
-                            b.lora_mid, b.lora_delta}) {
+                            b.lora_mid, b.lora_delta, b.sparse_mask}) {
                 if (p) env.free_device((int)d, p);
             }
             b = DieScratch{};
+        }
+    }
+
+    // Pinned host-staged async H2D copy (2-3.5x faster than pageable sync H2D for large weights).
+    void memcpy_h2d_staged(int die, void* dst_dev, const void* src_host, size_t bytes,
+                           void* pinned_buf, size_t pinned_cap) {
+        if (bytes == 0) return;
+        if (!pinned_buf || pinned_cap == 0 || bytes <= 65536) {
+            env.memcpy_h2d(die, dst_dev, src_host, bytes);
+            return;
+        }
+        auto& dc = env.die(die);
+        dc.set_current();
+        const uint8_t* src = static_cast<const uint8_t*>(src_host);
+        uint8_t* dst = static_cast<uint8_t*>(dst_dev);
+        size_t off = 0;
+        while (off < bytes) {
+            size_t chunk = std::min(pinned_cap, bytes - off);
+            std::memcpy(pinned_buf, src + off, chunk);
+            aclError e = aclrtMemcpyAsync(
+                dst + off, chunk, pinned_buf, chunk,
+                ACL_MEMCPY_HOST_TO_DEVICE, dc.compute_stream);
+            if (e != ACL_SUCCESS) {
+                throw std::runtime_error("memcpy_h2d_staged failed: " + std::to_string(e));
+            }
+            dc.sync_compute();
+            off += chunk;
         }
     }
 
@@ -524,7 +818,7 @@ struct H3DiTEngine::Impl {
             lora_dies.clear();
             lora_allocs.clear();
             lora_gate_one_3584.clear();
-            lora_gate_inv64_5376.clear();
+            lora_gate_inv_res_5376.clear();
             lora_gate_outproj_5376.clear();
             return;
         }
@@ -540,8 +834,8 @@ struct H3DiTEngine::Impl {
         for (size_t d = 0; d < lora_gate_one_3584.size(); ++d) {
             if (lora_gate_one_3584[d]) { env.free_device((int)d, lora_gate_one_3584[d]); lora_gate_one_3584[d] = nullptr; }
         }
-        for (size_t d = 0; d < lora_gate_inv64_5376.size(); ++d) {
-            if (lora_gate_inv64_5376[d]) { env.free_device((int)d, lora_gate_inv64_5376[d]); lora_gate_inv64_5376[d] = nullptr; }
+        for (size_t d = 0; d < lora_gate_inv_res_5376.size(); ++d) {
+            if (lora_gate_inv_res_5376[d]) { env.free_device((int)d, lora_gate_inv_res_5376[d]); lora_gate_inv_res_5376[d] = nullptr; }
         }
         for (size_t d = 0; d < lora_gate_outproj_5376.size(); ++d) {
             if (lora_gate_outproj_5376[d]) { env.free_device((int)d, lora_gate_outproj_5376[d]); lora_gate_outproj_5376[d] = nullptr; }
@@ -561,7 +855,7 @@ struct H3DiTEngine::Impl {
         lora_dies.assign(ndies, {});
         lora_allocs.assign(ndies, {});
         lora_gate_one_3584.assign(ndies, nullptr);
-        lora_gate_inv64_5376.assign(ndies, nullptr);
+        lora_gate_inv_res_5376.assign(ndies, nullptr);
         lora_gate_outproj_5376.assign(ndies, nullptr);
 
         const std::string suf = ".lora_A_rot.weight";
@@ -578,14 +872,19 @@ struct H3DiTEngine::Impl {
         }
 
         std::vector<uint16_t> ones_3584(3584, f32_to_f16_bits(1.0f));
-        std::vector<uint16_t> inv64_5376(kHidden, f32_to_f16_bits(kInvResidualScale));
+        std::vector<uint16_t> inv_res_5376(kHidden, f32_to_f16_bits(kInvResidualScale));
         std::vector<uint16_t> outproj_5376(kHidden, f32_to_f16_bits(kOutProjScale));
 
-        for (int d = 0; d < ndies; ++d) {
+        auto upload_lora_die = [&](int d) {
+            constexpr size_t kPinBytes = 32ULL << 20;
+            void* pinned = nullptr;
+            if (aclrtMallocHost(&pinned, kPinBytes) != ACL_SUCCESS) pinned = nullptr;
+            struct PinGuard { void* p; ~PinGuard() { if (p) aclrtFreeHost(p); } } pg{pinned};
+
             lora_gate_one_3584[d] = env.alloc_device(d, ones_3584.size() * 2);
             env.memcpy_h2d(d, lora_gate_one_3584[d], ones_3584.data(), ones_3584.size() * 2);
-            lora_gate_inv64_5376[d] = env.alloc_device(d, inv64_5376.size() * 2);
-            env.memcpy_h2d(d, lora_gate_inv64_5376[d], inv64_5376.data(), inv64_5376.size() * 2);
+            lora_gate_inv_res_5376[d] = env.alloc_device(d, inv_res_5376.size() * 2);
+            env.memcpy_h2d(d, lora_gate_inv_res_5376[d], inv_res_5376.data(), inv_res_5376.size() * 2);
             lora_gate_outproj_5376[d] = env.alloc_device(d, outproj_5376.size() * 2);
             env.memcpy_h2d(d, lora_gate_outproj_5376[d], outproj_5376.data(), outproj_5376.size() * 2);
 
@@ -615,7 +914,7 @@ struct H3DiTEngine::Impl {
                     throw std::runtime_error("LoRA rank mismatch for " + mod);
                 }
                 lp.a_nz_i8 = alloc_l(ta->data_bytes);
-                env.memcpy_h2d(d, lp.a_nz_i8, ta->data, ta->data_bytes);
+                memcpy_h2d_staged(d, lp.a_nz_i8, ta->data, ta->data_bytes, pinned, kPinBytes);
                 lp.a_scale_f32 = alloc_l(ts->data_bytes);
                 env.memcpy_h2d(d, lp.a_scale_f32, ts->data, ts->data_bytes);
                 lp.b_t_f16 = alloc_l(tb->data_bytes);
@@ -633,12 +932,18 @@ struct H3DiTEngine::Impl {
                             row[n] = f32_to_f16_bits(lut[row[n]] * kInvVScale);
                         }
                     }
-                    env.memcpy_h2d(d, lp.b_t_f16, scaled_b.data(), tb->data_bytes);
+                    memcpy_h2d_staged(d, lp.b_t_f16, scaled_b.data(), tb->data_bytes, pinned, kPinBytes);
                 } else {
-                    env.memcpy_h2d(d, lp.b_t_f16, tb->data, tb->data_bytes);
+                    memcpy_h2d_staged(d, lp.b_t_f16, tb->data, tb->data_bytes, pinned, kPinBytes);
                 }
                 lora_dies[d][mod] = lp;
             }
+        };
+
+        if (ndies == 2) {
+            pool.run_both([&]() { upload_lora_die(0); }, [&]() { upload_lora_die(1); });
+        } else {
+            upload_lora_die(0);
         }
         lora_loaded = true;
     }
@@ -794,10 +1099,15 @@ struct H3DiTEngine::Impl {
             env.memcpy_h2d(0, gate_one_table_d0, ones.data(), ones.size() * 2);
         }
 
-        // 3) 50 DiT blocks replicated to every active die.
+        // 3) 50 DiT blocks replicated to every active die in parallel with pinned host staging.
         //    Scale attn.out_proj and mlp.fc2 weight_scale by kInvResidualScale so
-        //    QMM_V4 outputs op/64 and fc2/64 directly in FP16 (zero overflow!).
-        for (int die = 0; die < ndies; ++die) {
+        //    QMM_V4 outputs op/256 and fc2/256 directly in FP16 (zero overflow!).
+        auto upload_blocks_die = [&](int die) {
+            constexpr size_t kPinBytes = 32ULL << 20;
+            void* pinned = nullptr;
+            if (aclrtMallocHost(&pinned, kPinBytes) != ACL_SUCCESS) pinned = nullptr;
+            struct PinGuard { void* p; ~PinGuard() { if (p) aclrtFreeHost(p); } } pg{pinned};
+
             auto& md = dies[die];
             for (int b = 0; b < kNumLayers; ++b) {
                 std::string p = "blocks." + std::to_string(b);
@@ -820,7 +1130,7 @@ struct H3DiTEngine::Impl {
                     h.N = tw->shape[0];
                     h.K = tw->shape[1];
                     h.w_nz = alloc_weight(die, tw->data_bytes);
-                    env.memcpy_h2d(die, h.w_nz, tw->data, tw->data_bytes);
+                    memcpy_h2d_staged(die, h.w_nz, tw->data, tw->data_bytes, pinned, kPinBytes);
 
                     h.w_scale = alloc_weight(die, ts->data_bytes);
                     const bool is_qkv = (std::strcmp(qf.name, "attn.qkv_proj") == 0);
@@ -851,25 +1161,37 @@ struct H3DiTEngine::Impl {
                     md[nm] = h;
                 }
             }
+        };
+
+        if (ndies == 2) {
+            pool.run_both([&]() { upload_blocks_die(0); }, [&]() { upload_blocks_die(1); });
+        } else {
+            upload_blocks_die(0);
         }
     }
 
-    void ensure_step_bufs(int die, int32_t M, int32_t S, int32_t Nt, bool use_sp2) {
+    void ensure_step_bufs(int die, int32_t M, int32_t S, int32_t Nt, bool use_sp2,
+                          size_t need_sparse_bytes = 0) {
         auto& b = step_bufs[die];
+        const int32_t want_slots = (Nt <= 16) ? kNumLayers : 2;
         if (M <= b.cap_M && (!use_sp2 || S <= b.cap_S) && Nt <= b.cap_Nt &&
-            (!use_sp2 || b.k_full != nullptr) && (!lora_loaded || b.has_lora_scratch)) {
+            want_slots <= b.mod_slots &&
+            (!use_sp2 || b.k_full != nullptr) && (!lora_loaded || b.has_lora_scratch) &&
+            need_sparse_bytes <= b.sparse_mask_bytes) {
             return;
         }
         // Free existing scratch for this die and reallocate.
+        env.die(die).sync_compute();
         for (void* p : {b.x, b.h, b.scratch, b.q, b.scale, b.qb, b.kb, b.vb, b.ob,
                         b.k_full, b.v_full, b.mod_table, b.ridx, b.cs,
-                        b.lora_mid, b.lora_delta}) {
+                        b.lora_mid, b.lora_delta, b.sparse_mask}) {
             if (p) env.free_device(die, p);
         }
         b = DieScratch{};
         b.cap_M = M;
         b.cap_S = use_sp2 ? S : 0;
         b.cap_Nt = std::max<int32_t>(Nt, 4);
+        b.mod_slots = want_slots;
 
         b.x = env.alloc_device(die, (size_t)M * kHidden * 2);
         b.h = env.alloc_device(die, (size_t)M * kHidden * 2);
@@ -880,7 +1202,7 @@ struct H3DiTEngine::Impl {
         b.kb = env.alloc_device(die, (size_t)kNumHeads * M * kHeadDim * 2);
         b.vb = env.alloc_device(die, (size_t)kNumHeads * M * kHeadDim * 2);
         b.ob = env.alloc_device(die, (size_t)kNumHeads * M * kHeadDim * 2);
-        b.mod_table = env.alloc_device(die, (size_t)b.cap_Nt * 3 * 6 * kHidden * 2);
+        b.mod_table = env.alloc_device(die, (size_t)b.mod_slots * (size_t)b.cap_Nt * 3 * 6 * kHidden * 2);
         b.ridx = env.alloc_device(die, (size_t)M * 4);
         b.cs = env.alloc_device(die, (size_t)M * 2 * kRotHalf * 4);
         if (use_sp2) {
@@ -892,6 +1214,10 @@ struct H3DiTEngine::Impl {
             b.lora_mid = env.alloc_device(die, (size_t)M * kMaxLoraRank * 2);
             b.lora_delta = env.alloc_device(die, (size_t)M * (2 * kFFN) * 2);
             b.has_lora_scratch = true;
+        }
+        if (need_sparse_bytes > 0) {
+            b.sparse_mask = env.alloc_device(die, need_sparse_bytes);
+            b.sparse_mask_bytes = need_sparse_bytes;
         }
     }
 
@@ -929,7 +1255,7 @@ struct H3DiTEngine::Impl {
             const std::string op_suf = ".attn.out_proj";
             bool is_out_proj = (name.size() > op_suf.size() &&
                                 name.compare(name.size() - op_suf.size(), op_suf.size(), op_suf) == 0);
-            void* gate_ptr = is_out_proj ? lora_gate_outproj_5376[die] : lora_gate_inv64_5376[die];
+            void* gate_ptr = is_out_proj ? lora_gate_outproj_5376[die] : lora_gate_inv_res_5376[die];
             h3_gated_residual(dc.compute_stream, base_out, b.lora_delta,
                               gate_ptr, nullptr, base_out,
                               (uint32_t)M, (uint32_t)lp.N, 1, 0);
@@ -1067,15 +1393,16 @@ struct H3DiTEngine::Impl {
         }
     }
 
-    // Single-die DiT block on Die 0.
-    void dit_block_1die(int blk, int32_t M) {
+    // Single-die DiT block on Die 0 (fully asynchronous across all 50 blocks when mod_table is pre-uploaded).
+    void dit_block_1die(int blk, int32_t M, const void* mod_ptr,
+                        const void* block_mask_u8, bool sync_after) {
         auto& dc = env.die(0);
         auto& b = step_bufs[0];
         dc.set_current();
         std::string p = "blocks." + std::to_string(blk);
 
         h3_adaln_modulate(dc.compute_stream, b.x, dies[0].at(p + ".norm1.weight").w_f16,
-                          b.mod_table, b.ridx, b.h, (uint32_t)M, kHidden, 6, 0, 1, kScaledNormEps);
+                          mod_ptr, b.ridx, b.h, (uint32_t)M, kHidden, 6, 0, 1, kScaledNormEps);
         quant_linear(0, b.h, b.q, b.scale, p + ".attn.qkv_proj", b.scratch, M);
         apply_lora_if_present(0, p + ".attn.qkv_proj", b.q, b.scale, b.scratch, M, false);
         h3_qknorm_mrope_bnsd(dc.compute_stream, b.scratch,
@@ -1083,178 +1410,94 @@ struct H3DiTEngine::Impl {
                              dies[0].at(p + ".attn.k_norm.weight").w_f16,
                              b.cs, b.qb, b.kb, b.vb,
                              (uint32_t)M, kNumHeads, kHeadDim, kRotHalf, kNormEps);
-        attn->flash_attn_bnsd(0, b.qb, b.kb, b.vb, b.ob, kNumHeads, M, M, kHeadDim, kNumHeads, kAttnScaleScaled);
+        attn->flash_attn_bnsd(0, b.qb, b.kb, b.vb, b.ob, kNumHeads, M, M, kHeadDim, kNumHeads,
+                              kAttnScaleScaled, false, block_mask_u8);
         h3_bnsd_to_bsnd(dc.compute_stream, b.ob, b.scratch, (uint32_t)M, kNumHeads, kHeadDim);
         quant_linear(0, b.scratch, b.q, b.scale, p + ".attn.out_proj", b.h, M);
         apply_lora_if_present(0, p + ".attn.out_proj", b.q, b.scale, b.h, M, true);
-        h3_gated_residual(dc.compute_stream, b.x, b.h, b.mod_table, b.ridx, b.x,
+        h3_gated_residual(dc.compute_stream, b.x, b.h, mod_ptr, b.ridx, b.x,
                           (uint32_t)M, kHidden, 6, 2);
 
         h3_adaln_modulate(dc.compute_stream, b.x, dies[0].at(p + ".norm2.weight").w_f16,
-                          b.mod_table, b.ridx, b.h, (uint32_t)M, kHidden, 6, 3, 4, kScaledNormEps);
+                          mod_ptr, b.ridx, b.h, (uint32_t)M, kHidden, 6, 3, 4, kScaledNormEps);
         quant_linear(0, b.h, b.q, b.scale, p + ".mlp.fc1", b.scratch, M);
         apply_lora_if_present(0, p + ".mlp.fc1", b.q, b.scale, b.scratch, M, false);
         h3_swiglu_convrot256_quant(dc.compute_stream, b.scratch, b.q, b.scale, (uint32_t)M, kFFN);
         lin->quant_matmul_nz_b(0, b.q, b.scale, qlw(p + ".mlp.fc2", 0), b.h, M);
         apply_lora_if_present(0, p + ".mlp.fc2", b.q, b.scale, b.h, M, true);
-        h3_gated_residual(dc.compute_stream, b.x, b.h, b.mod_table, b.ridx, b.x,
+        h3_gated_residual(dc.compute_stream, b.x, b.h, mod_ptr, b.ridx, b.x,
                           (uint32_t)M, kHidden, 6, 5);
-        // Sync before next block overwrites mod_table H2D and OpCache executor addrs.
-        dc.sync_compute();
+        if (sync_after) dc.sync_compute();
     }
 
-    // 2-die SP-2 DiT block: parallel K1..K3, P2P SDMA AllGather K/V + parallel PFA_V3, parallel K4..MLP.
-    void dit_block_sp2(int blk, int32_t S0, int32_t S1) {
+    // 2-die SP-2 DiT block using persistent DieWorkerPool:
+    //   - 0 std::thread spawns per block
+    //   - 1 compute sync per block (right before SDMA AllGather) instead of 3
+    //   - Attention + K4..MLP + next block's K1..K3 pipeline seamlessly on compute_stream
+    void dit_block_sp2(int blk, int32_t S0, int32_t S1,
+                       const void* mod_ptr0, const void* mod_ptr1,
+                       const void* mask0_u8, const void* mask1_u8,
+                       bool sync_after) {
         std::string p = "blocks." + std::to_string(blk);
-        std::exception_ptr ep0, ep1;
+        const int64_t S_total = (int64_t)S0 + (int64_t)S1;
 
-        auto run_k13 = [&](int die, int32_t M, std::exception_ptr& ep) {
-            try {
-                auto& dc = env.die(die);
-                auto& b = step_bufs[die];
-                dc.set_current();
-                h3_adaln_modulate(dc.compute_stream, b.x, dies[die].at(p + ".norm1.weight").w_f16,
-                                  b.mod_table, b.ridx, b.h,
-                                  (uint32_t)M, kHidden, 6, 0, 1, kScaledNormEps);
-                quant_linear(die, b.h, b.q, b.scale, p + ".attn.qkv_proj", b.scratch, M);
-                apply_lora_if_present(die, p + ".attn.qkv_proj", b.q, b.scale, b.scratch, M, false);
-                h3_qknorm_mrope_bnsd(dc.compute_stream, b.scratch,
-                                     dies[die].at(p + ".attn.q_norm.weight").w_f16,
-                                     dies[die].at(p + ".attn.k_norm.weight").w_f16,
-                                     b.cs, b.qb, b.kb, b.vb,
-                                     (uint32_t)M, kNumHeads, kHeadDim, kRotHalf, kNormEps);
-            } catch (...) {
-                ep = std::current_exception();
-            }
+        auto run_k13 = [&](int die, int32_t M, const void* mod_ptr) {
+            auto& dc = env.die(die);
+            auto& b = step_bufs[die];
+            dc.set_current();
+            h3_adaln_modulate(dc.compute_stream, b.x, dies[die].at(p + ".norm1.weight").w_f16,
+                              mod_ptr, b.ridx, b.h,
+                              (uint32_t)M, kHidden, 6, 0, 1, kScaledNormEps);
+            quant_linear(die, b.h, b.q, b.scale, p + ".attn.qkv_proj", b.scratch, M);
+            apply_lora_if_present(die, p + ".attn.qkv_proj", b.q, b.scale, b.scratch, M, false);
+            h3_qknorm_mrope_bnsd(dc.compute_stream, b.scratch,
+                                 dies[die].at(p + ".attn.q_norm.weight").w_f16,
+                                 dies[die].at(p + ".attn.k_norm.weight").w_f16,
+                                 b.cs, b.qb, b.kb, b.vb,
+                                 (uint32_t)M, kNumHeads, kHeadDim, kRotHalf, kNormEps);
+            // Single sync point per block so SDMA comm_stream reads fresh K/V.
+            dc.sync_compute();
         };
-        std::thread t0(run_k13, 0, S0, std::ref(ep0));
-        std::thread t1(run_k13, 1, S1, std::ref(ep1));
-        t0.join();
-        t1.join();
-        if (ep0) std::rethrow_exception(ep0);
-        if (ep1) std::rethrow_exception(ep1);
+        pool.run_both([&]() { run_k13(0, S0, mod_ptr0); },
+                      [&]() { run_k13(1, S1, mod_ptr1); });
 
-        // Ascend 310P aclrtMemcpy2dAsync enforces a ~8 MiB pitch cap, failing with
-        // ACL_ERROR_INVALID_PARAM (107000) on 10s/15s sequences (S > ~24K, full_pitch > 6 MiB).
-        // Use runtime 2D fast path when full_pitch <= 6 MiB, and per-head 1D aclrtMemcpyAsync
-        // (zero pitch cap, full SDMA wire speed) for longer sequences without editing runtime/.
-        const size_t full_pitch = static_cast<size_t>(S0 + S1) * static_cast<size_t>(kHeadDim) * 2u;
-        static const bool force_1d = (std::getenv("H3_FORCE_1D_ALLGATHER") != nullptr);
-        if (!force_1d && full_pitch <= (6ULL << 20)) {
-            attn->sp2_allgather_kv_and_attn(
-                step_bufs[0].qb, step_bufs[0].kb, step_bufs[0].vb, step_bufs[0].ob, S0,
-                step_bufs[1].qb, step_bufs[1].kb, step_bufs[1].vb, step_bufs[1].ob, S1,
-                step_bufs[0].k_full, step_bufs[0].v_full,
-                step_bufs[1].k_full, step_bufs[1].v_full,
-                kNumHeads, kHeadDim, kAttnScaleScaled);
-        } else {
-            env.die(0).sync_compute();
-            env.die(1).sync_compute();
+        // P2PComm::all_gather_bnsd_sp2 handles Ascend 310P >6 MiB pitch fallback natively (H11).
+        p2p->all_gather_bnsd_sp2(step_bufs[0].kb, S0, step_bufs[1].kb, S1,
+                                 step_bufs[0].k_full, step_bufs[1].k_full,
+                                 kNumHeads, kHeadDim, 2, false);
+        p2p->all_gather_bnsd_sp2(step_bufs[0].vb, S0, step_bufs[1].vb, S1,
+                                 step_bufs[0].v_full, step_bufs[1].v_full,
+                                 kNumHeads, kHeadDim, 2, true);
 
-            const size_t row0_bytes = static_cast<size_t>(S0) * static_cast<size_t>(kHeadDim) * 2u;
-            const size_t row1_bytes = static_cast<size_t>(S1) * static_cast<size_t>(kHeadDim) * 2u;
-            auto allgather_1d = [&](const void* d0_local, const void* d1_local,
-                                    void* d0_full, void* d1_full) {
-                auto& dc0 = env.die(0);
-                auto& dc1 = env.die(1);
-                const auto* s0p = static_cast<const uint8_t*>(d0_local);
-                const auto* s1p = static_cast<const uint8_t*>(d1_local);
-                auto* f0p = static_cast<uint8_t*>(d0_full);
-                auto* f1p = static_cast<uint8_t*>(d1_full);
+        auto run_attn_mlp = [&](int die, int32_t M, const void* mod_ptr, const void* mask_u8) {
+            auto& dc = env.die(die);
+            auto& b = step_bufs[die];
+            dc.set_current();
+            attn->flash_attn_bnsd(die, b.qb, b.k_full, b.v_full, b.ob,
+                                  kNumHeads, M, S_total, kHeadDim, kNumHeads,
+                                  kAttnScaleScaled, false, mask_u8);
+            h3_bnsd_to_bsnd(dc.compute_stream, b.ob, b.scratch,
+                            (uint32_t)M, kNumHeads, kHeadDim);
+            quant_linear(die, b.scratch, b.q, b.scale, p + ".attn.out_proj", b.h, M);
+            apply_lora_if_present(die, p + ".attn.out_proj", b.q, b.scale, b.h, M, true);
+            h3_gated_residual(dc.compute_stream, b.x, b.h, mod_ptr, b.ridx, b.x,
+                              (uint32_t)M, kHidden, 6, 2);
 
-                dc0.set_current();
-                for (uint32_t h = 0; h < kNumHeads; ++h) {
-                    const void* src = s0p + static_cast<size_t>(h) * row0_bytes;
-                    aclError e = aclrtMemcpyAsync(
-                        f1p + static_cast<size_t>(h) * full_pitch, row0_bytes, src, row0_bytes,
-                        ACL_MEMCPY_DEVICE_TO_DEVICE, dc0.comm_stream);
-                    if (e != ACL_SUCCESS)
-                        throw std::runtime_error("SP2 1D AllGather 0->1 failed: " + std::to_string(e));
-                    e = aclrtMemcpyAsync(
-                        f0p + static_cast<size_t>(h) * full_pitch, row0_bytes, src, row0_bytes,
-                        ACL_MEMCPY_DEVICE_TO_DEVICE, dc0.comm_stream);
-                    if (e != ACL_SUCCESS)
-                        throw std::runtime_error("SP2 1D AllGather 0->0 failed: " + std::to_string(e));
-                }
-
-                dc1.set_current();
-                for (uint32_t h = 0; h < kNumHeads; ++h) {
-                    const void* src = s1p + static_cast<size_t>(h) * row1_bytes;
-                    aclError e = aclrtMemcpyAsync(
-                        f0p + static_cast<size_t>(h) * full_pitch + row0_bytes, row1_bytes, src, row1_bytes,
-                        ACL_MEMCPY_DEVICE_TO_DEVICE, dc1.comm_stream);
-                    if (e != ACL_SUCCESS)
-                        throw std::runtime_error("SP2 1D AllGather 1->0 failed: " + std::to_string(e));
-                    e = aclrtMemcpyAsync(
-                        f1p + static_cast<size_t>(h) * full_pitch + row0_bytes, row1_bytes, src, row1_bytes,
-                        ACL_MEMCPY_DEVICE_TO_DEVICE, dc1.comm_stream);
-                    if (e != ACL_SUCCESS)
-                        throw std::runtime_error("SP2 1D AllGather 1->1 failed: " + std::to_string(e));
-                }
-            };
-            allgather_1d(step_bufs[0].kb, step_bufs[1].kb, step_bufs[0].k_full, step_bufs[1].k_full);
-            allgather_1d(step_bufs[0].vb, step_bufs[1].vb, step_bufs[0].v_full, step_bufs[1].v_full);
-            env.die(0).sync_comm();
-            env.die(1).sync_comm();
-
-            const int64_t s_total = static_cast<int64_t>(S0) + static_cast<int64_t>(S1);
-            std::exception_ptr aep0, aep1;
-            std::thread at0([&]() {
-                try {
-                    attn->flash_attn_bnsd(0, step_bufs[0].qb, step_bufs[0].k_full, step_bufs[0].v_full,
-                                          step_bufs[0].ob, kNumHeads, S0, s_total, kHeadDim, kNumHeads,
-                                          kAttnScaleScaled);
-                    env.die(0).sync_compute();
-                } catch (...) { aep0 = std::current_exception(); }
-            });
-            std::thread at1([&]() {
-                try {
-                    attn->flash_attn_bnsd(1, step_bufs[1].qb, step_bufs[1].k_full, step_bufs[1].v_full,
-                                          step_bufs[1].ob, kNumHeads, S1, s_total, kHeadDim, kNumHeads,
-                                          kAttnScaleScaled);
-                    env.die(1).sync_compute();
-                } catch (...) { aep1 = std::current_exception(); }
-            });
-            at0.join();
-            at1.join();
-            if (aep0) std::rethrow_exception(aep0);
-            if (aep1) std::rethrow_exception(aep1);
-        }
-
-        auto run_k4_mlp = [&](int die, int32_t M, std::exception_ptr& ep) {
-            try {
-                auto& dc = env.die(die);
-                auto& b = step_bufs[die];
-                dc.set_current();
-                h3_bnsd_to_bsnd(dc.compute_stream, b.ob, b.scratch,
-                                (uint32_t)M, kNumHeads, kHeadDim);
-                quant_linear(die, b.scratch, b.q, b.scale, p + ".attn.out_proj", b.h, M);
-                apply_lora_if_present(die, p + ".attn.out_proj", b.q, b.scale, b.h, M, true);
-                h3_gated_residual(dc.compute_stream, b.x, b.h, b.mod_table, b.ridx, b.x,
-                                  (uint32_t)M, kHidden, 6, 2);
-
-                h3_adaln_modulate(dc.compute_stream, b.x, dies[die].at(p + ".norm2.weight").w_f16,
-                                  b.mod_table, b.ridx, b.h,
-                                  (uint32_t)M, kHidden, 6, 3, 4, kScaledNormEps);
-                quant_linear(die, b.h, b.q, b.scale, p + ".mlp.fc1", b.scratch, M);
-                apply_lora_if_present(die, p + ".mlp.fc1", b.q, b.scale, b.scratch, M, false);
-                h3_swiglu_convrot256_quant(dc.compute_stream, b.scratch, b.q, b.scale,
-                                           (uint32_t)M, kFFN);
-                lin->quant_matmul_nz_b(die, b.q, b.scale, qlw(p + ".mlp.fc2", die), b.h, M);
-                apply_lora_if_present(die, p + ".mlp.fc2", b.q, b.scale, b.h, M, true);
-                h3_gated_residual(dc.compute_stream, b.x, b.h, b.mod_table, b.ridx, b.x,
-                                  (uint32_t)M, kHidden, 6, 5);
-                dc.sync_compute();
-            } catch (...) {
-                ep = std::current_exception();
-            }
+            h3_adaln_modulate(dc.compute_stream, b.x, dies[die].at(p + ".norm2.weight").w_f16,
+                              mod_ptr, b.ridx, b.h,
+                              (uint32_t)M, kHidden, 6, 3, 4, kScaledNormEps);
+            quant_linear(die, b.h, b.q, b.scale, p + ".mlp.fc1", b.scratch, M);
+            apply_lora_if_present(die, p + ".mlp.fc1", b.q, b.scale, b.scratch, M, false);
+            h3_swiglu_convrot256_quant(dc.compute_stream, b.scratch, b.q, b.scale,
+                                       (uint32_t)M, kFFN);
+            lin->quant_matmul_nz_b(die, b.q, b.scale, qlw(p + ".mlp.fc2", die), b.h, M);
+            apply_lora_if_present(die, p + ".mlp.fc2", b.q, b.scale, b.h, M, true);
+            h3_gated_residual(dc.compute_stream, b.x, b.h, mod_ptr, b.ridx, b.x,
+                              (uint32_t)M, kHidden, 6, 5);
+            if (sync_after) dc.sync_compute();
         };
-        std::thread f0(run_k4_mlp, 0, S0, std::ref(ep0));
-        std::thread f1(run_k4_mlp, 1, S1, std::ref(ep1));
-        f0.join();
-        f1.join();
-        if (ep0) std::rethrow_exception(ep0);
-        if (ep1) std::rethrow_exception(ep1);
+        pool.run_both([&]() { run_attn_mlp(0, S0, mod_ptr0, mask0_u8); },
+                      [&]() { run_attn_mlp(1, S1, mod_ptr1, mask1_u8); });
     }
 };
 
@@ -1339,9 +1582,15 @@ DitOutput H3DiTEngine::forward_step(const DitInput& in, const DebugDump* dump) {
     const int32_t Hh = in.latent_h;
     const int32_t Ww = in.latent_w;
     const int32_t AT = in.audio_t;
+    if (T <= 0 || Hh <= 0 || Ww <= 0 || (Hh % 2) != 0 || (Ww % 2) != 0 || AT < 0) {
+        throw std::runtime_error("forward_step: invalid latent dims (require T>0, even Hh/Ww>0, AT>=0)");
+    }
 
     PackedLayout layout = PackedLayout::build(text_len, T, Hh, Ww, AT, in.refs);
     const int32_t S = layout.seq_len;
+    if (S <= 0) {
+        throw std::runtime_error("forward_step: empty packed sequence (S<=0)");
+    }
     const double sigma_v = std::max(1e-6, (double)in.sigma);
     const double t_v = 1.0 - sigma_v;
     const double t_a = 1.0 - time_shift_sigma(sigma_v, (double)in.shift_v, (double)in.shift_a);
@@ -1423,13 +1672,35 @@ DitOutput H3DiTEngine::forward_step(const DitInput& in, const DebugDump* dump) {
     auto die_M = [&](int d) -> int32_t { return d == 0 ? S0 : S1; };
     auto die_off = [&](int d) -> int32_t { return d == 0 ? 0 : S0; };
 
+    const SparseAttnConfig sparse_cfg = read_sparse_config();
+    std::vector<std::vector<uint8_t>> sparse_host((size_t)ndies);
     for (int d = 0; d < ndies; ++d) {
-        E.ensure_step_bufs(d, die_M(d), S, Nt, use_sp2);
+        size_t need_sparse = 0;
+        if (sparse_cfg.enabled) {
+            double keep_r = 1.0;
+            build_3d_sparse_block_mask(layout, die_off(d), die_M(d), S, kNumHeads,
+                                       sparse_cfg, sparse_host[d], &keep_r);
+            need_sparse = sparse_host[d].size();
+            if (d == 0 && !E.sparse_logged) {
+                std::fprintf(stderr,
+                    "[H3-Sparse] 3D block-sparse active: %.1f%% tiles kept (%.2fx attn skip) "
+                    "window_t=%d stride_t=%d dense=[0..%d, %d..%d]\n",
+                    keep_r * 100.0, (keep_r > 0.0 ? 1.0 / keep_r : 1.0),
+                    sparse_cfg.window_t, sparse_cfg.stride_t,
+                    sparse_cfg.dense_head - 1, kNumLayers - sparse_cfg.dense_tail, kNumLayers - 1);
+                E.sparse_logged = true;
+            }
+        }
+        E.ensure_step_bufs(d, die_M(d), S, Nt, use_sp2, need_sparse);
         E.env.memcpy_h2d(d, E.step_bufs[d].ridx,
                          row_idx.data() + die_off(d), (size_t)die_M(d) * 4);
         E.env.memcpy_h2d(d, E.step_bufs[d].cs,
                          cos_sin.data() + (size_t)die_off(d) * 2 * kRotHalf,
                          (size_t)die_M(d) * 2 * kRotHalf * 4);
+        if (need_sparse > 0) {
+            E.env.memcpy_h2d(d, E.step_bufs[d].sparse_mask,
+                             sparse_host[d].data(), need_sparse);
+        }
     }
 
     // ---- 1) TokenRefiner (Die 0) ----
@@ -1575,19 +1846,133 @@ DitOutput H3DiTEngine::forward_step(const DitInput& in, const DebugDump* dump) {
     }
 
     // ---- 3) 50 DiT Blocks ----
-    std::vector<uint16_t> mod_host((size_t)Nt * 3 * 6 * kHidden);
-    for (int blk = 0; blk < kNumLayers; ++blk) {
-        const auto& ad = E.blk_adaln[blk];
-        compute_adaln_mod_f16(t_emb.data(), Nt, ad.w_f16, ad.b_f16, ad.N, mod_host.data());
+    // Pre-upload all 50 blocks' AdaLN modulation tables once when mod_slots == kNumLayers
+    // (saves 50 per-block H2Ds and eliminates per-block host sync bubbles).
+    const size_t mod_blk_elems = (size_t)Nt * 3 * 6 * kHidden;
+    const size_t mod_blk_bytes = mod_blk_elems * 2;
+    const bool preupload_all_mods = (E.step_bufs[0].mod_slots >= kNumLayers);
+    std::vector<uint16_t> mod_host;
+    if (preupload_all_mods) {
+        mod_host.resize((size_t)kNumLayers * mod_blk_elems);
+        for (int blk = 0; blk < kNumLayers; ++blk) {
+            const auto& ad = E.blk_adaln[blk];
+            compute_adaln_mod_f16(t_emb.data(), Nt, ad.w_f16, ad.b_f16, ad.N,
+                                  mod_host.data() + (size_t)blk * mod_blk_elems);
+        }
         for (int d = 0; d < ndies; ++d) {
             E.env.memcpy_h2d(d, E.step_bufs[d].mod_table, mod_host.data(),
-                             (size_t)Nt * (size_t)ad.N * 2);
+                             (size_t)kNumLayers * mod_blk_bytes);
+        }
+    } else {
+        mod_host.resize(mod_blk_elems);
+    }
+
+    // TaylorSeer trunk-delta skip check (modes 1 and 2, only active inside sample_euler).
+    constexpr int kTaylorStart = 4;
+    constexpr int kTaylorEnd = 46; // skips blocks [4..45] (42/50 = 84% of DiT compute)
+    auto is_taylor_skip_step = [&]() -> bool {
+        if (dump && !dump->dir.empty()) return false;
+        if (E.taylor.mode != 1 && E.taylor.mode != 2) return false;
+        if (E.taylor.step_idx < 0 || E.taylor.captured_count < 2) return false;
+        int s = E.taylor.step_idx;
+        int n = E.taylor.total_steps;
+        if (s <= 1 || s >= n - 1) return false;
+        if (E.taylor.mode == 1) return (s == 3 || s == 5);
+        return (s == 3 || s == 5 || s == 6);
+    };
+    const bool taylor_trunk_active =
+        ((E.taylor.mode == 1 || E.taylor.mode == 2) &&
+         E.taylor.step_idx >= 0 && (!dump || dump->dir.empty()));
+    const bool taylor_skip_this_step = is_taylor_skip_step();
+    std::vector<std::vector<float>> taylor_h_before((size_t)ndies);
+
+    for (int blk = 0; blk < kNumLayers; ++blk) {
+        // TaylorSeer trunk-delta hook right before block kTaylorStart
+        if (taylor_trunk_active && blk == kTaylorStart) {
+            for (int d = 0; d < ndies; ++d) {
+                int32_t M = die_M(d);
+                E.env.die(d).sync_compute();
+                std::vector<uint16_t> h_f16((size_t)M * kHidden);
+                E.env.memcpy_d2h(d, h_f16.data(), E.step_bufs[d].x, h_f16.size() * 2);
+                if (taylor_skip_this_step &&
+                    E.taylor.delta_last[d].size() == h_f16.size() &&
+                    E.taylor.delta_prev[d].size() == h_f16.size()) {
+                    float denom = E.taylor.sigma_last - E.taylor.sigma_prev;
+                    float ratio = (std::abs(denom) > 1e-6f)
+                                  ? ((in.sigma - E.taylor.sigma_last) / denom) : 0.0f;
+                    ratio = std::max(-0.5f, std::min(1.5f, ratio));
+                    const auto& dl = E.taylor.delta_last[d];
+                    const auto& dp = E.taylor.delta_prev[d];
+                    for (size_t i = 0; i < h_f16.size(); ++i) {
+                        float pred_delta = dl[i] + (dl[i] - dp[i]) * ratio;
+                        h_f16[i] = f32_to_f16_bits(lut[h_f16[i]] + pred_delta);
+                    }
+                    E.env.memcpy_h2d(d, E.step_bufs[d].x, h_f16.data(), h_f16.size() * 2);
+                } else {
+                    taylor_h_before[d].resize(h_f16.size());
+                    for (size_t i = 0; i < h_f16.size(); ++i) {
+                        taylor_h_before[d][i] = lut[h_f16[i]];
+                    }
+                }
+            }
+            if (taylor_skip_this_step) {
+                blk = kTaylorEnd - 1; // loop increment advances to kTaylorEnd
+                continue;
+            }
         }
 
-        if (!use_sp2) {
-            E.dit_block_1die(blk, S0);
+        const void* mod_ptr0 = nullptr;
+        const void* mod_ptr1 = nullptr;
+        bool sync_blk = !preupload_all_mods;
+        if (preupload_all_mods) {
+            mod_ptr0 = static_cast<const uint8_t*>(E.step_bufs[0].mod_table) + (size_t)blk * mod_blk_bytes;
+            if (use_sp2) {
+                mod_ptr1 = static_cast<const uint8_t*>(E.step_bufs[1].mod_table) + (size_t)blk * mod_blk_bytes;
+            }
         } else {
-            E.dit_block_sp2(blk, S0, S1);
+            const auto& ad = E.blk_adaln[blk];
+            compute_adaln_mod_f16(t_emb.data(), Nt, ad.w_f16, ad.b_f16, ad.N, mod_host.data());
+            size_t slot = (size_t)(blk & 1);
+            for (int d = 0; d < ndies; ++d) {
+                uint8_t* dst = static_cast<uint8_t*>(E.step_bufs[d].mod_table) + slot * mod_blk_bytes;
+                E.env.memcpy_h2d(d, dst, mod_host.data(), (size_t)Nt * (size_t)ad.N * 2);
+            }
+            mod_ptr0 = static_cast<const uint8_t*>(E.step_bufs[0].mod_table) + slot * mod_blk_bytes;
+            if (use_sp2) {
+                mod_ptr1 = static_cast<const uint8_t*>(E.step_bufs[1].mod_table) + slot * mod_blk_bytes;
+            }
+        }
+
+        const bool use_sparse_blk =
+            sparse_cfg.enabled &&
+            blk >= sparse_cfg.dense_head &&
+            blk < (kNumLayers - sparse_cfg.dense_tail);
+        const void* mask0 = use_sparse_blk ? E.step_bufs[0].sparse_mask : nullptr;
+        const void* mask1 = (use_sparse_blk && use_sp2) ? E.step_bufs[1].sparse_mask : nullptr;
+
+        if (!use_sp2) {
+            E.dit_block_1die(blk, S0, mod_ptr0, mask0, sync_blk);
+        } else {
+            E.dit_block_sp2(blk, S0, S1, mod_ptr0, mod_ptr1, mask0, mask1, sync_blk);
+        }
+
+        // Capture full-step trunk delta right after block kTaylorEnd - 1
+        if (taylor_trunk_active && !taylor_skip_this_step && blk == kTaylorEnd - 1) {
+            for (int d = 0; d < ndies; ++d) {
+                int32_t M = die_M(d);
+                E.env.die(d).sync_compute();
+                std::vector<uint16_t> h_f16((size_t)M * kHidden);
+                E.env.memcpy_d2h(d, h_f16.data(), E.step_bufs[d].x, h_f16.size() * 2);
+                E.taylor.delta_prev[d] = std::move(E.taylor.delta_last[d]);
+                E.taylor.delta_last[d].resize(h_f16.size());
+                const auto& hb = taylor_h_before[d];
+                for (size_t i = 0; i < h_f16.size(); ++i) {
+                    E.taylor.delta_last[d][i] = lut[h_f16[i]] - hb[i];
+                }
+            }
+            E.taylor.sigma_prev = E.taylor.sigma_last;
+            E.taylor.sigma_last = in.sigma;
+            E.taylor.captured_count++;
         }
 
         if (dump && !dump->dir.empty() && (blk == 0 || blk == 24 || blk == 49)) {
@@ -1605,6 +1990,10 @@ DitOutput H3DiTEngine::forward_step(const DitInput& in, const DebugDump* dump) {
             write_f32_file(dump->dir + "/block_" + std::to_string(blk) + "_out.bin",
                            host.data(), host.size());
         }
+    }
+    // Ensure all 50 blocks have finished on every die before FinalLayer reads step_bufs[d].x.
+    for (int d = 0; d < ndies; ++d) {
+        E.env.die(d).sync_compute();
     }
 
     // ---- 4) FinalLayer (Die 0) ----
@@ -1722,27 +2111,72 @@ std::vector<double> H3DiTEngine::sample_euler(
     auto gv = build_shifted_sigmas(cfg.steps, (double)cfg.shift_v);
     auto ga = build_shifted_sigmas(cfg.steps, (double)cfg.shift_a);
 
+    const int32_t taylor_mode = read_taylor_mode();
+    const int ndies = impl_->env.num_dies();
+    impl_->taylor.reset(taylor_mode, cfg.steps, ndies);
+    if (taylor_mode > 0) {
+        std::fprintf(stderr, "[H3-TaylorSeer] mode=%d enabled across %d steps\n",
+                     taylor_mode, cfg.steps);
+    }
+
+    // Velocity-space history for H3_TAYLOR_MODE=3
+    std::vector<float> v_vid_prev, v_vid_last, v_aud_prev, v_aud_last;
+    float vel_sigma_prev = 0.0f, vel_sigma_last = 0.0f;
+    int32_t vel_captured = 0;
+
     std::vector<double> times;
     times.reserve((size_t)cfg.steps);
     for (int32_t i = 0; i < cfg.steps; ++i) {
-        DitInput in;
-        in.x_latent = x_video;
-        in.audio_latent = x_audio;
-        in.text_embeds = refined_text;
-        in.text_embeds_refined = true;
-        in.token_tags = token_tags;
-        in.refs = refs;
-        in.latent_t = latent_t;
-        in.latent_h = latent_h;
-        in.latent_w = latent_w;
-        in.audio_t = audio_t;
-        in.sigma = (float)gv[i];
-        in.shift_v = cfg.shift_v;
-        in.shift_a = cfg.shift_a;
-        in.seed = cfg.seed;
-        in.visual_cond_noise_aug = cfg.visual_cond_noise_aug;
+        impl_->taylor.step_idx = i;
+        DitOutput out;
 
-        DitOutput out = forward_step(in);
+        bool vel_skip = (taylor_mode == 3 && vel_captured >= 2 &&
+                         (i == 3 || i == 5 || i == 6) && i < cfg.steps - 1);
+        if (vel_skip) {
+            auto t0 = std::chrono::steady_clock::now();
+            float denom = vel_sigma_last - vel_sigma_prev;
+            float ratio = (std::abs(denom) > 1e-6f)
+                          ? (((float)gv[i] - vel_sigma_last) / denom) : 0.0f;
+            ratio = std::max(-0.5f, std::min(1.5f, ratio));
+            out.v_video.resize(v_vid_last.size());
+            for (size_t k = 0; k < out.v_video.size(); ++k) {
+                out.v_video[k] = v_vid_last[k] + (v_vid_last[k] - v_vid_prev[k]) * ratio;
+            }
+            out.v_audio.resize(v_aud_last.size());
+            for (size_t k = 0; k < out.v_audio.size(); ++k) {
+                out.v_audio[k] = v_aud_last[k] + (v_aud_last[k] - v_aud_prev[k]) * ratio;
+            }
+            auto t1 = std::chrono::steady_clock::now();
+            out.step_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        } else {
+            DitInput in;
+            in.x_latent = x_video;
+            in.audio_latent = x_audio;
+            in.text_embeds = refined_text;
+            in.text_embeds_refined = true;
+            in.token_tags = token_tags;
+            in.refs = refs;
+            in.latent_t = latent_t;
+            in.latent_h = latent_h;
+            in.latent_w = latent_w;
+            in.audio_t = audio_t;
+            in.sigma = (float)gv[i];
+            in.shift_v = cfg.shift_v;
+            in.shift_a = cfg.shift_a;
+            in.seed = cfg.seed;
+            in.visual_cond_noise_aug = cfg.visual_cond_noise_aug;
+
+            out = forward_step(in);
+            if (taylor_mode == 3) {
+                v_vid_prev = std::move(v_vid_last);
+                v_vid_last = out.v_video;
+                v_aud_prev = std::move(v_aud_last);
+                v_aud_last = out.v_audio;
+                vel_sigma_prev = vel_sigma_last;
+                vel_sigma_last = (float)gv[i];
+                vel_captured++;
+            }
+        }
         times.push_back(out.step_ms);
 
         // out.v_video / out.v_audio are ComfyUI dx/dsigma = -head_out.
@@ -1755,6 +2189,7 @@ std::vector<double> H3DiTEngine::sample_euler(
             x_audio[k] += dsa * out.v_audio[k];
         }
     }
+    impl_->taylor.reset(0, 0, ndies);
     return times;
 }
 

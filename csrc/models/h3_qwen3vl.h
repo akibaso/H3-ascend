@@ -20,7 +20,9 @@
 #include "weight_loader.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -55,7 +57,9 @@ struct H3CondCache {
     std::vector<float> text_embeds;       // [text_len, 5120] FP32
     std::vector<int64_t> token_tags;      // [text_len] INT64
     std::vector<RefLat> ref_latents;      // 0..4 reference image latents
-    std::array<uint8_t, 32> sha256{};
+    std::array<uint8_t, 32> sha256{};     // prompt/key or payload SHA-256
+    std::array<uint8_t, 16> weight_fingerprint{}; // O(1) header+tail fingerprint of weights
+    uint32_t ref_image_mode = 0;          // 0=normal, 1=first_last, etc.
 };
 
 H3_API bool save_h3cond(const std::string& path, const H3CondCache& cond);
@@ -92,9 +96,13 @@ public:
                        const std::vector<Qwen3VLImage>& images,
                        Qwen3VLOut& out, double* elapsed_s = nullptr);
 
-    // Compute deterministic SHA-256 over token_ids + image dimensions/pixels.
+    // Compute deterministic SHA-256 over token_ids + image dimensions/pixels (+ optional weight_fingerprint & mode).
     static std::array<uint8_t, 32> compute_key_sha256(const std::vector<int64_t>& token_ids,
                                                       const std::vector<QwenImageInput>& images);
+    static std::array<uint8_t, 32> compute_key_sha256(const std::vector<int64_t>& token_ids,
+                                                      const std::vector<QwenImageInput>& images,
+                                                      const std::array<uint8_t, 16>& weight_fingerprint,
+                                                      uint32_t ref_image_mode = 0);
     static std::string sha256_hex(const std::array<uint8_t, 32>& digest);
 
     // Byte-exact .h3cond disk cache save/load.
@@ -155,6 +163,8 @@ private:
     void release_device();
 
     WeightLoader loader_;
+    AclEnv* env_ = nullptr;
+    std::weak_ptr<std::atomic<bool>> env_alive_;
     int die_ = -1;
     std::unordered_map<std::string, void*> dev_;
     const uint16_t* embed_tokens_host_ = nullptr; // [151936, 5120] F16 mmap'd

@@ -15,8 +15,10 @@
 
 #include "acl_env.h"
 #include "weight_loader.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -56,6 +58,8 @@ public:
 
 private:
     WeightLoader loader_;
+    AclEnv* env_ = nullptr;
+    std::weak_ptr<std::atomic<bool>> env_alive_;
     int die_ = -1;
     std::unordered_map<std::string, void*> dev_;
     void release_device();

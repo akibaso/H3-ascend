@@ -1,13 +1,17 @@
 #pragma once
 // Shared host-side aclnn helpers for M2 models (Audio VAE, Video VAE, Qwen3-VL).
-// All ops run under h3::g_opapi_mutex() on dc.compute_stream and reuse
-// dc.workspace_ptr (syncing before workspace growth for async safety).
+// All hot-loop ops use per-die h3::g_die_opapi_mutex(dc.device_id) + repeatable
+// OpCache (acquiring global h3::g_opapi_mutex() only on cache miss in strict
+// lock order: per-die mutex first, global mutex second) and reuse dc.workspace_ptr
+// (syncing before workspace growth for async safety).
 
 #include "acl_env.h"
+#include "op_cache.h"
 
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
 #include <aclnn/aclnn_base.h>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -43,36 +47,39 @@ inline uint16_t fp32_to_fp16_bits(float v) {
     }
     uint32_t round_bit = mant & 0x1000u;
     uint32_t sticky = mant & 0x0FFFu;
-    uint32_t lsb = (mant >> 13) & 1u;
-    if (round_bit && (sticky || lsb)) {
-        mant += 0x2000u;
-        if (mant & 0x800000u) {
-            mant = 0;
+    uint32_t m = mant >> 13;
+    if (round_bit && (sticky || (m & 1u))) {
+        ++m;
+        if (m == 0x0400u) {
+            m = 0;
             ++exp;
             if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
         }
     }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | m);
 }
 
 inline float fp16_bits_to_fp32(uint16_t h) {
     uint32_t sign = (static_cast<uint32_t>(h) & 0x8000u) << 16;
-    uint32_t exp = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x3FFu;
-    uint32_t u;
+    uint32_t exp = (static_cast<uint32_t>(h) >> 10) & 0x1Fu;
+    uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
+    uint32_t u = 0;
     if (exp == 0) {
         if (mant == 0) {
             u = sign;
         } else {
-            exp = 113;
-            while (!(mant & 0x400u)) { mant <<= 1; --exp; }
-            mant &= 0x3FFu;
-            u = sign | (exp << 23) | (mant << 13);
+            exp = 1;
+            while ((mant & 0x0400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x03FFu;
+            u = sign | ((exp + 112u) << 23) | (mant << 13);
         }
     } else if (exp == 31) {
         u = sign | 0x7F800000u | (mant << 13);
     } else {
-        u = sign | ((exp + 112) << 23) | (mant << 13);
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
     }
     float f;
     __builtin_memcpy(&f, &u, 4);
@@ -93,6 +100,27 @@ inline std::vector<uint16_t> fp32_to_fp16_host(const float* p, size_t n) {
     for (size_t i = 0; i < n; ++i) out[i] = fp32_to_fp16_bits(p[i]);
     return out;
 }
+
+// Streaming FIPS-180-4 SHA-256 (shared across Qwen3-VL cache & CLI fingerprinting).
+struct Sha256 {
+    uint32_t st[8];
+    uint64_t total_len = 0;
+    uint8_t buf[64];
+    size_t buf_len = 0;
+
+    Sha256();
+    void update(const void* data, size_t len);
+    std::array<uint8_t, 32> final_bytes();
+    std::string final_hex();
+};
+
+// Fast O(1) 16-byte SHA-256 fingerprint of a weight file (file size + first 64 KiB + last 4 KiB).
+// Returns all-zero array if the file cannot be opened.
+std::array<uint8_t, 16> file_header_fingerprint16(const std::string& path);
+
+// Combine two 16-byte weight fingerprints (e.g. Qwen3-VL + Video VAE) into one 16-byte digest.
+std::array<uint8_t, 16> combine_weight_fingerprints(const std::array<uint8_t, 16>& a,
+                                                    const std::array<uint8_t, 16>& b);
 
 // RAII device buffer.
 struct DevBuf {
@@ -215,7 +243,7 @@ inline void check_status(aclnnStatus st, const char* what) {
 }
 
 // Async-safe two-phase aclnn runner reusing dc.workspace_ptr.
-// Caller must already hold h3::g_opapi_mutex().
+// Caller must already hold h3::g_die_opapi_mutex(dc.device_id) (and g_opapi_mutex on miss).
 template <typename GetSize, typename Execute>
 inline void run_op_locked(h3::DieContext& dc, const char* what, GetSize&& get_size, Execute&& execute) {
     dc.set_current();
@@ -231,7 +259,12 @@ inline void run_op_locked(h3::DieContext& dc, const char* what, GetSize&& get_si
     check_status(execute(ws ? dc.workspace_ptr : nullptr, ws, exec, dc.compute_stream), what);
 }
 
-// ---- aclnn op wrappers (all acquire h3::g_opapi_mutex internally) ----
+// Clear cached M2 repeatable aclOpExecutors for a given die (syncing dc.compute_stream first).
+// Call during model unload() or before AclEnv shutdown to guarantee zero async stream UAF.
+void clear_m2_op_cache(h3::DieContext& dc);
+void clear_all_m2_op_caches();
+
+// ---- aclnn op wrappers (per-die mutex + repeatable OpCache internally) ----
 
 void conv_nd(h3::DieContext& dc,
              const void* x, aclDataType xdt, const std::vector<int64_t>& xshape,
@@ -250,6 +283,32 @@ void layer_norm_2d(h3::DieContext& dc,
                    const void* x, const void* w, const void* b, double eps,
                    void* y, void* mean_buf, void* rstd_buf,
                    aclDataType dt, int64_t rows, int64_t cols);
+
+void group_norm_4d(h3::DieContext& dc,
+                   const void* x, const void* gamma, const void* beta,
+                   int64_t N, int64_t C, int64_t HxW, int64_t groups, double eps,
+                   void* out, void* mean_buf, void* rstd_buf, aclDataType dt);
+
+void reflection_pad2d(h3::DieContext& dc,
+                      const void* x, const std::vector<int64_t>& xshape,
+                      const std::vector<int64_t>& pad_lrtb,
+                      void* out, const std::vector<int64_t>& oshape, aclDataType dt);
+
+void constant_pad_nd(h3::DieContext& dc,
+                     const void* x, const std::vector<int64_t>& xshape,
+                     const std::vector<int64_t>& pads, float value,
+                     void* out, const std::vector<int64_t>& oshape, aclDataType dt);
+
+void rotary_pos_emb(h3::DieContext& dc,
+                    const void* x, const void* cos, const void* sin, void* out,
+                    const std::vector<int64_t>& xshape,
+                    const std::vector<int64_t>& cs_shape,
+                    aclDataType dt, int64_t mode = 0);
+
+void slice_dim(h3::DieContext& dc,
+               const void* x, const std::vector<int64_t>& xshape,
+               int64_t dim, int64_t start, int64_t end,
+               void* out, const std::vector<int64_t>& oshape, aclDataType dt);
 
 void gelu_tanh(h3::DieContext& dc, const void* x, void* y, aclDataType dt, const std::vector<int64_t>& shape);
 void gelu_exact(h3::DieContext& dc, const void* x, void* y, aclDataType dt, const std::vector<int64_t>& shape);
@@ -274,7 +333,7 @@ void mm_op(h3::DieContext& dc,
            void* c, aclDataType cdt, const std::vector<int64_t>& cshape, bool trans_b);
 
 // Causal (or non-causal if mask_u8 == nullptr) GQA FlashAttention in BNSD FP16.
-// mask_u8: [Sq, Skv] ACL_UINT8 (1 = masked out, 0 = kept), or nullptr.
+// mask_u8: [Sq, Skv] ACL_BOOL (1 = masked out, 0 = kept), or nullptr.
 void pfa_bnsd(h3::DieContext& dc,
               const void* q_bnsd_f16, const void* k_bnsd_f16, const void* v_bnsd_f16,
               const void* mask_u8, void* out_bnsd_f16,

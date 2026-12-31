@@ -80,8 +80,15 @@ void amp_block(DieContext& dc, const AudioVae& vae,
 AudioVae::~AudioVae() { unload(); }
 
 void AudioVae::unload() {
+    auto alive = env_alive_.lock();
+    if (alive && alive->load(std::memory_order_acquire) &&
+        env_ && env_->is_initialized() && die_ >= 0 && die_ < env_->num_dies()) {
+        h3m2::clear_m2_op_cache(env_->die(die_));
+    }
     release_device();
     loader_.close();
+    env_ = nullptr;
+    env_alive_.reset();
 }
 
 void AudioVae::release_device() {
@@ -99,7 +106,7 @@ void* AudioVae::dev_ptr(const std::string& name) const {
 
 bool AudioVae::load(AclEnv& env, int die, const std::string& h3bin_path) {
     unload();
-    if (!loader_.open(h3bin_path, /*verify_payloads=*/true)) {
+    if (!loader_.open(h3bin_path, /*verify_payloads=*/false)) {
         last_err_ = "AudioVae::load open failed: " + loader_.last_error();
         return false;
     }
@@ -123,6 +130,8 @@ bool AudioVae::load(AclEnv& env, int die, const std::string& h3bin_path) {
         dev_.emplace(tv.name, p);
     }
     die_ = die;
+    env_ = &env;
+    env_alive_ = env.alive_token();
     return true;
 }
 
@@ -262,25 +271,44 @@ bool AudioVae::decode(AclEnv& env, int die, const float* z_host, int64_t B, int6
 
 bool AudioVae::write_wav_stereo_32k(const std::string& path, const float* samples_lr,
                                     int64_t num_frames) {
-    std::ofstream f(path, std::ios::binary);
+    if (!samples_lr || num_frames <= 0) return false;
+    constexpr int64_t kMaxWavFrames = (static_cast<int64_t>(0xFFFFFFFFu) - 36LL) / 4LL;
+    if (num_frames > kMaxWavFrames) return false;
+
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
     if (!f) return false;
     auto wr_u32 = [&](uint32_t v) { f.write(reinterpret_cast<const char*>(&v), 4); };
     auto wr_u16 = [&](uint16_t v) { f.write(reinterpret_cast<const char*>(&v), 2); };
     auto wr_tag = [&](const char* s) { f.write(s, 4); };
-    const uint32_t data_bytes = static_cast<uint32_t>(num_frames * 4);
-    wr_tag("RIFF"); wr_u32(36 + data_bytes); wr_tag("WAVE");
-    wr_tag("fmt "); wr_u32(16); wr_u16(1); wr_u16(2);
-    wr_u32(32000); wr_u32(32000 * 4); wr_u16(4); wr_u16(16);
+    const uint32_t data_bytes = static_cast<uint32_t>(num_frames * 4LL);
+    wr_tag("RIFF"); wr_u32(36u + data_bytes); wr_tag("WAVE");
+    wr_tag("fmt "); wr_u32(16u); wr_u16(1u); wr_u16(2u);
+    wr_u32(32000u); wr_u32(32000u * 4u); wr_u16(4u); wr_u16(16u);
     wr_tag("data"); wr_u32(data_bytes);
-    for (int64_t i = 0; i < num_frames; ++i) {
-        for (int ch = 0; ch < 2; ++ch) {
-            float v = std::max(-1.0f, std::min(1.0f, samples_lr[static_cast<size_t>(ch) * num_frames + i]));
-            int32_t s = static_cast<int32_t>(std::lround(v * 32767.0f));
-            if (s < -32768) s = -32768;
-            if (s > 32767) s = 32767;
-            wr_u16(static_cast<uint16_t>(static_cast<int16_t>(s)));
+
+    constexpr int64_t kChunkFrames = 65536;
+    std::vector<int16_t> pcm(static_cast<size_t>(std::min(num_frames, kChunkFrames) * 2));
+    const float* ch0 = samples_lr;
+    const float* ch1 = samples_lr + static_cast<size_t>(num_frames);
+    for (int64_t off = 0; off < num_frames; off += kChunkFrames) {
+        const int64_t n = std::min(kChunkFrames, num_frames - off);
+        for (int64_t i = 0; i < n; ++i) {
+            auto quant = [](float v) -> int16_t {
+                if (!std::isfinite(v)) v = 0.0f;
+                v = std::max(-1.0f, std::min(1.0f, v));
+                int32_t s = static_cast<int32_t>(std::lround(v * 32767.0f));
+                if (s < -32768) s = -32768;
+                if (s > 32767) s = 32767;
+                return static_cast<int16_t>(s);
+            };
+            pcm[static_cast<size_t>(2 * i)]     = quant(ch0[off + i]);
+            pcm[static_cast<size_t>(2 * i + 1)] = quant(ch1[off + i]);
         }
+        f.write(reinterpret_cast<const char*>(pcm.data()),
+                static_cast<std::streamsize>(n * 4));
+        if (!f) return false;
     }
+    f.flush();
     return static_cast<bool>(f);
 }
 

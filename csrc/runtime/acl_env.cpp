@@ -1,6 +1,7 @@
 #include "acl_env.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
@@ -10,6 +11,12 @@ namespace h3 {
 std::mutex& g_opapi_mutex() {
     static std::mutex mu;
     return mu;
+}
+
+std::mutex& g_die_opapi_mutex(int die_id) {
+    static std::array<std::mutex, 8> die_mus;
+    size_t idx = static_cast<size_t>(die_id >= 0 ? die_id : 0) % die_mus.size();
+    return die_mus[idx];
 }
 
 void DieContext::set_current() const {
@@ -22,6 +29,8 @@ void DieContext::ensure_workspace(size_t needed_bytes) {
     if (needed_bytes <= workspace_bytes) return;
     set_current();
     if (workspace_ptr) {
+        // Synchronize compute stream before freeing workspace to prevent async stream UAF (H2).
+        sync_compute();
         aclrtFree(workspace_ptr);
         workspace_ptr = nullptr;
         workspace_bytes = 0;
@@ -104,10 +113,13 @@ bool AclEnv::init(int num_dies, size_t init_workspace_bytes) {
     }
     dies_[0].set_current();
     initialized_ = true;
+    if (!alive_token_) alive_token_ = std::make_shared<std::atomic<bool>>(true);
+    else alive_token_->store(true, std::memory_order_release);
     return true;
 }
 
 void AclEnv::shutdown() {
+    if (alive_token_) alive_token_->store(false, std::memory_order_release);
     for (auto& dc : dies_) {
         if (dc.ctx) {
             aclrtSetCurrentContext(dc.ctx);

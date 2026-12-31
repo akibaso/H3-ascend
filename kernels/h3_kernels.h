@@ -127,4 +127,48 @@ H3_API void h3_audio_snakebeta_act1d(
     uint32_t L,
     uint32_t block_dim = 8);
 
+// K7: H3FlashAttn2 — Ascend 310P3 Cube-pipelined FlashAttention-2 (BNSD FP16, Dh=128).
+//   Removes CANN 310P PFA_V3 65536 seqlen ceiling (uint64_t GM offsets), supports MHA & GQA,
+//   optional causal mask, optional block-sparse mask [H, ceil(Sq/64), ceil(Skv/128)] uint8,
+//   and optional workspace for tile-contiguous FRACTAL_NZ K/V pre-packing.
+H3_API uint64_t h3_flash_attn2_workspace_bytes(uint32_t H_kv, uint32_t Skv);
+
+H3_API void h3_flash_attn2_bnsd(
+    void* stream,
+    const void* q_bnsd_f16,
+    const void* k_bnsd_f16,
+    const void* v_bnsd_f16,
+    void* o_bnsd_f16,
+    uint32_t H,
+    uint32_t H_kv,
+    uint32_t Sq,
+    uint32_t Skv,
+    uint32_t Dh,
+    float scale,
+    bool is_causal = false,
+    const void* block_mask_u8 = nullptr,
+    uint32_t block_dim = 8,
+    void* workspace = nullptr);
+
+// K8: H3SageAttn — Ascend 310P3 Smooth-K + INT8 Q@K^T (138.94 TOPS/die) + FP16 P@V SageAttention.
+H3_API uint64_t h3_sage_attn_workspace_bytes(uint32_t H, uint32_t H_kv, uint32_t Sq, uint32_t Skv);
+
+H3_API void h3_sage_attn_bnsd(
+    void* stream,
+    const void* q_bnsd_f16,
+    const void* k_bnsd_f16,
+    const void* v_bnsd_f16,
+    void* o_bnsd_f16,
+    void* workspace,
+    uint32_t H,
+    uint32_t H_kv,
+    uint32_t Sq,
+    uint32_t Skv,
+    uint32_t Dh,
+    float scale,
+    bool is_causal = false,
+    const void* block_mask_u8 = nullptr,
+    bool do_smooth_k = true,
+    uint32_t block_dim = 8);
+
 } // namespace h3

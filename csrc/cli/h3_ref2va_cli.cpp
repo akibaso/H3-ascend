@@ -13,6 +13,7 @@
 #include "acl_env.h"
 #include "h3_audio_vae.h"
 #include "h3_dit.h"
+#include "h3_m2_common.h"
 #include "h3_qwen3vl.h"
 #include "h3_video_vae.h"
 
@@ -27,8 +28,10 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -236,6 +239,24 @@ struct SubprocessPipe {
     pid_t pid = -1;
     FILE* stream = nullptr;
 
+    SubprocessPipe() = default;
+    SubprocessPipe(const SubprocessPipe&) = delete;
+    SubprocessPipe& operator=(const SubprocessPipe&) = delete;
+    SubprocessPipe(SubprocessPipe&& o) noexcept : pid(o.pid), stream(o.stream) {
+        o.pid = -1;
+        o.stream = nullptr;
+    }
+    SubprocessPipe& operator=(SubprocessPipe&& o) noexcept {
+        if (this != &o) {
+            if (stream || pid > 0) close_and_wait();
+            pid = o.pid;
+            stream = o.stream;
+            o.pid = -1;
+            o.stream = nullptr;
+        }
+        return *this;
+    }
+
     static SubprocessPipe spawn(const std::vector<std::string>& argv, bool write_stdin) {
         int pipefd[2];
         if (::pipe(pipefd) != 0) throw std::runtime_error("pipe() failed");
@@ -390,10 +411,36 @@ static bool extract_json_string(const std::string& s, const std::string& key, si
     if (pos == std::string::npos || pos >= to) return false;
     pos = s.find('"', pos + 1);
     if (pos == std::string::npos || pos >= to) return false;
-    size_t end = s.find('"', pos + 1);
-    if (end == std::string::npos || end > to) return false;
-    out = s.substr(pos + 1, end - pos - 1);
-    return true;
+    std::string res;
+    bool esc = false;
+    for (size_t i = pos + 1; i < to; ++i) {
+        char c = s[i];
+        if (esc) {
+            switch (c) {
+                case '"':  res.push_back('"'); break;
+                case '\\': res.push_back('\\'); break;
+                case '/':  res.push_back('/'); break;
+                case 'b':  res.push_back('\b'); break;
+                case 'f':  res.push_back('\f'); break;
+                case 'n':  res.push_back('\n'); break;
+                case 'r':  res.push_back('\r'); break;
+                case 't':  res.push_back('\t'); break;
+                default:   res.push_back(c); break;
+            }
+            esc = false;
+            continue;
+        }
+        if (c == '\\') {
+            esc = true;
+            continue;
+        }
+        if (c == '"') {
+            out = std::move(res);
+            return true;
+        }
+        res.push_back(c);
+    }
+    return false;
 }
 
 static bool extract_json_int(const std::string& s, const std::string& key, size_t from, size_t to, int32_t& out) {
@@ -567,10 +614,18 @@ void print_usage(const char* prog) {
         "  --single-die                          Run DiT on Die 0 only (default: 2-Die SP-2)\n"
         "  --no-cache                            Ignore existing .h3cond cache in Phase 1\n"
         "  --serial-encode / --serial-decode     Disable Die 0 || Die 1 parallelism in Phase 1/3\n"
-        "  --use-dit-sampler                     Call H3DiTEngine::sample_turbo_8step directly\n"
+        "  --use-dit-sampler                     Route Phase 2 through H3DiTEngine::sample_euler (auto-enabled when H3_TAYLOR_MODE>0)\n"
         "  --dit-weights / --qwen-weights / --vvae-weights / --avae-weights <path> (env: H3_WEIGHTS_DIR, default: ./weights)\n"
         "  --lora <path.h3lora>                  Online Turbo v1.1 LoRA sidecar (env: H3_LORA_WEIGHTS)\n"
-        "  --no-lora                             Disable online LoRA sidecar\n",
+        "  --no-lora                             Disable online LoRA sidecar\n"
+        "\n"
+        "Attention & acceleration env vars:\n"
+        "  H3_USE_PFA_V3=1                       Fall back from default K7 H3FlashAttn2 to CANN PromptFlashAttentionV3 (Skv<=65536)\n"
+        "  H3_SPARSE_ATTN=1                      Opt-in 3D spatiotemporal block-sparse attention (H3_SPARSE_WINDOW_T/STRIDE_T/DENSE_HEAD/DENSE_TAIL)\n"
+        "  H3_TAYLOR_MODE=<0|1|2|3>              Opt-in TaylorSeer step caching (1/2=trunk-delta, 3=velocity; auto-enables --use-dit-sampler)\n"
+        "  H3_SAGE_ATTN=1                        Opt-in K8 INT8 Q@K^T SageAttention (H3_SAGE_SMOOTH_K=1; slower than K7 on 310P3 PIPE_V)\n"
+        "  H3_FORCE_1D_ALLGATHER=1               Force 1-die-safe serial K/V gather fallback instead of P2P SDMA\n"
+        "  H3_VERIFY_WEIGHTS_CRC=1               Verify full multi-GB .h3bin payload CRC32 on load (header/index CRC always on)\n",
         prog);
 }
 
@@ -646,18 +701,14 @@ int run_phase1_encode(const CliConfig& cfg) {
             bundle.images.push_back(load_and_resize_ref_image(p, cfg.width, cfg.height, cfg.ref_image_size));
     }
 
-    // Compute deterministic SHA-256 key over raw_ids + resized ref RGB bytes + resize params.
-    Sha256 sha;
-    sha.update_str("h3cond_v1|");
-    sha.update(bundle.raw_ids.data(), bundle.raw_ids.size() * sizeof(int64_t));
-    int32_t n_imgs = static_cast<int32_t>(bundle.images.size());
-    sha.update(&n_imgs, sizeof(n_imgs));
-    for (const auto& im : bundle.images) {
-        sha.update(&im.height, sizeof(im.height));
-        sha.update(&im.width, sizeof(im.width));
-        sha.update(im.rgb.data(), im.rgb.size() * sizeof(float));
-    }
-    std::string sha_hex = sha.final_hex();
+    // Compute deterministic SHA-256 key over raw_ids + resized ref RGB bytes + weight header fingerprint + ref_image_mode.
+    const auto qwen_fp = h3m2::file_header_fingerprint16(cfg.qwen_weights);
+    const auto vvae_fp = h3m2::file_header_fingerprint16(cfg.vvae_weights);
+    const auto weight_fingerprint = h3m2::combine_weight_fingerprints(qwen_fp, vvae_fp);
+    const uint32_t ref_image_mode = (cfg.ref_image_size == "max") ? 1u : 0u;
+    const auto key_sha = h3::Qwen3VL::compute_key_sha256(bundle.raw_ids, bundle.images,
+                                                         weight_fingerprint, ref_image_mode);
+    const std::string sha_hex = h3::Qwen3VL::sha256_hex(key_sha);
     std::string cache_path = cfg.cond_file.empty()
         ? (fs::path(cfg.cache_dir) / (sha_hex + ".h3cond")).string()
         : cfg.cond_file;
@@ -668,12 +719,14 @@ int run_phase1_encode(const CliConfig& cfg) {
     h3::H3CondCache cond;
 
     if (!cfg.no_cache && fs::exists(cache_path)) {
-        if (h3::load_h3cond(cache_path, cond)) {
+        if (h3::load_h3cond(cache_path, cond) &&
+            cond.weight_fingerprint == weight_fingerprint &&
+            cond.ref_image_mode == ref_image_mode) {
             cache_hit = true;
             std::fprintf(stderr, "[phase1] CACHE HIT (%s): text_len=%d, refs=%zu (%.3fs)\n",
                          cache_path.c_str(), cond.text_len, cond.ref_latents.size(), total_tm.elapsed_s());
         } else {
-            std::fprintf(stderr, "[phase1] cache file exists but failed to load (%s), recomputing...\n",
+            std::fprintf(stderr, "[phase1] cache file exists but failed validation/fingerprint (%s), recomputing...\n",
                          cache_path.c_str());
         }
     }
@@ -714,7 +767,7 @@ int run_phase1_encode(const CliConfig& cfg) {
                 WallTimer wt;
                 int enc_die = cfg.serial_encode ? 0 : 1;
                 h3::VideoVae vvae;
-                if (!vvae.load(env, enc_die, cfg.vvae_weights))
+                if (!vvae.load(env, enc_die, cfg.vvae_weights, h3::VideoVaeLoadMode::EncoderOnly))
                     throw std::runtime_error("VideoVae::load (enc) failed: " + vvae.last_error());
                 for (size_t i = 0; i < bundle.images.size(); ++i) {
                     const auto& im = bundle.images[i];
@@ -775,6 +828,9 @@ int run_phase1_encode(const CliConfig& cfg) {
         cond.text_embeds = std::move(qwen_out.text_embeds);
         cond.token_tags = std::move(qwen_out.token_tags);
         cond.ref_latents = std::move(ref_lats);
+        cond.sha256 = key_sha;
+        cond.weight_fingerprint = weight_fingerprint;
+        cond.ref_image_mode = ref_image_mode;
 
         if (!h3::save_h3cond(cache_path, cond))
             throw std::runtime_error("save_h3cond failed: " + cache_path);
@@ -868,12 +924,34 @@ int run_phase2_denoise(const CliConfig& cfg) {
 
     std::vector<double> step_ms;
     WallTimer denoise_tm;
-    if (cfg.use_dit_sampler && cfg.steps == 8 && std::abs(cfg.shift_v - 12.0) < 1e-6 &&
-        std::abs(cfg.shift_a - 3.0) < 1e-6) {
-        std::fprintf(stderr, "[phase2] running H3DiTEngine::sample_turbo_8step (seed=%lld)...\n",
-                     (long long)cfg.seed);
-        step_ms = dit.sample_turbo_8step(x_video, x_audio, cond.text_embeds, cond.token_tags,
-                                         refs, T, Hh, Ww, AT, cfg.seed);
+    int32_t taylor_mode = 0;
+    if (const char* tv = std::getenv("H3_TAYLOR_MODE"); tv && *tv) {
+        taylor_mode = std::atoi(tv);
+    }
+    bool route_dit_sampler = cfg.use_dit_sampler;
+    if (taylor_mode > 0 && !route_dit_sampler) {
+        if (std::abs(cfg.vel_sign - 1.0) < 1e-6) {
+            route_dit_sampler = true;
+            std::fprintf(stderr,
+                         "[phase2] H3_TAYLOR_MODE=%d detected: auto-enabling H3DiTEngine::sample_euler\n",
+                         taylor_mode);
+        } else {
+            std::fprintf(stderr,
+                         "[phase2] WARNING: H3_TAYLOR_MODE=%d ignored because --vel-sign=%.3f != +1.0\n",
+                         taylor_mode, cfg.vel_sign);
+        }
+    }
+    if (route_dit_sampler && std::abs(cfg.vel_sign - 1.0) < 1e-6) {
+        h3::SampleConfig scfg;
+        scfg.steps = cfg.steps;
+        scfg.shift_v = cfg.shift_v;
+        scfg.shift_a = cfg.shift_a;
+        scfg.seed = cfg.seed;
+        std::fprintf(stderr,
+                     "[phase2] running H3DiTEngine::sample_euler (steps=%d, shift_v=%.2f, shift_a=%.2f, seed=%lld, taylor=%d)...\n",
+                     scfg.steps, scfg.shift_v, scfg.shift_a, (long long)scfg.seed, taylor_mode);
+        step_ms = dit.sample_euler(x_video, x_audio, cond.text_embeds, cond.token_tags,
+                                   refs, T, Hh, Ww, AT, scfg);
     } else {
         auto make_grid = [](int32_t n, double shift) {
             std::vector<double> g;
@@ -966,11 +1044,12 @@ int run_phase2_denoise(const CliConfig& cfg) {
     return 0;
 }
 
-// ---- Phase 3: Die 0 Video VAE Dec || Die 1 Audio VAE Dec -> WAV + ffmpeg MP4 ----
+// ---- Phase 3: Audio VAE Dec + 2-Die Parallel Video VAE Dec -> streaming ffmpeg MP4 ----
 int run_phase3_decode(const CliConfig& cfg) {
     WallTimer total_tm;
     fs::create_directories(cfg.work_dir);
-    fs::create_directories(fs::path(cfg.out_mp4).parent_path());
+    if (auto parent = fs::path(cfg.out_mp4).parent_path(); !parent.empty())
+        fs::create_directories(parent);
 
     const int32_t T = video_latent_t(cfg.frames);
     const int32_t Hh = cfg.height / 16;
@@ -989,37 +1068,27 @@ int run_phase3_decode(const CliConfig& cfg) {
                                  " expected " + std::to_string(exp_a));
 
     h3::AclEnv env;
+    const bool use_2die_vdec = (!cfg.serial_decode && T > 5);
     int want_dies = cfg.serial_decode ? 1 : 2;
     if (!env.init(want_dies, 512ULL << 20))
         throw std::runtime_error("Phase 3 AclEnv::init failed: " + env.last_error());
 
-    h3::VideoVaeDecodeOut vout;
+    h3::VideoVae vvae0, vvae1;
     h3::AudioVaeOutput aout;
     double t_vdec_s = 0.0, t_adec_s = 0.0;
+    std::string wav_path = (fs::path(cfg.work_dir) / "audio_32k.wav").string();
     std::exception_ptr err0 = nullptr, err1 = nullptr;
 
-    auto run_vdec = [&]() {
-        try {
-            WallTimer wt;
-            h3::VideoVae vvae;
-            if (!vvae.load(env, 0, cfg.vvae_weights))
-                throw std::runtime_error("VideoVae::load (dec) failed: " + vvae.last_error());
-            double ds = 0.0;
-            if (!vvae.decode(env, 0, x_video.data(), 1, T, Hh, Ww, vout, &ds))
-                throw std::runtime_error("VideoVae::decode failed: " + vvae.last_error());
-            vvae.unload();
-            t_vdec_s = wt.elapsed_s();
-            auto st = check_stats(vout.rgb);
-            std::fprintf(stderr, "[phase3][die0] Video VAE Dec done: [1,3,%ld,%ld,%ld] (decode=%.2fs, total=%.2fs, min=%.3f, max=%.3f, nan=%zu)\n",
-                         vout.F, vout.H, vout.W, ds, t_vdec_s, st.min_v, st.max_v, st.n_nan);
-            if (st.n_nan > 0 || st.n_inf > 0)
-                throw std::runtime_error("NaN/Inf in Video VAE decoded RGB");
-        } catch (...) {
-            err0 = std::current_exception();
-        }
-    };
-
-    auto run_adec = [&]() {
+    // Stage 3: Zero-idle 2-Die overlap + streaming RGB24 ffmpeg mux.
+    // On 2 dies (when T > 5 -> multiple clip chunks):
+    //   - Die 0 loads DecoderOnly VideoVae (~1s) and IMMEDIATELY starts decoding Clip 0.
+    //   - Concurrently on Die 1 worker thread (`die1_prepare`): Audio VAE decode + WAV write
+    //     -> signal `wav_ready` -> unload Audio VAE -> load DecoderOnly VideoVae -> join dynamic
+    //     temporal-chunk work-stealing queue alongside Die 0.
+    //   - `ffmpeg` spawns lazily on the first RGB24 chunk once `wav_ready` is satisfied.
+    WallTimer vdec_total_tm;
+    auto run_adec_and_prep_die1 = [&](std::promise<void>* wav_ready_p) {
+        bool wav_signaled = false;
         try {
             WallTimer wt;
             int adie = cfg.serial_decode ? 0 : 1;
@@ -1030,73 +1099,134 @@ int run_phase3_decode(const CliConfig& cfg) {
             if (!avae.decode(env, adie, x_audio.data(), 1, AT, aout, &ds))
                 throw std::runtime_error("AudioVae::decode failed: " + avae.last_error());
             avae.unload();
-            t_adec_s = wt.elapsed_s();
             auto st = check_stats(aout.samples);
-            std::fprintf(stderr, "[phase3][die%d] Audio VAE Dec done: [1,2,%ld] @32kHz (decode=%.2fs, total=%.2fs, peak=%.4f, rms=%.4f, nan=%zu)\n",
-                         adie, aout.length, ds, t_adec_s, std::max(std::abs(st.min_v), std::abs(st.max_v)), st.rms, st.n_nan);
             if (st.n_nan > 0 || st.n_inf > 0)
                 throw std::runtime_error("NaN/Inf in Audio VAE decoded waveform");
+            if (!h3::AudioVae::write_wav_stereo_32k(wav_path, aout.samples.data(), aout.length))
+                throw std::runtime_error("write_wav_stereo_32k failed: " + wav_path);
+            t_adec_s = wt.elapsed_s();
+            std::fprintf(stderr, "[phase3][die%d] Audio VAE Dec + WAV done: [1,2,%ld] @32kHz (decode=%.2fs, total=%.2fs, peak=%.4f, rms=%.4f, nan=%zu)\n",
+                         adie, aout.length, ds, t_adec_s, std::max(std::abs(st.min_v), std::abs(st.max_v)), st.rms, st.n_nan);
+            if (wav_ready_p) {
+                wav_ready_p->set_value();
+                wav_signaled = true;
+            }
+            if (use_2die_vdec) {
+                if (!vvae1.load(env, 1, cfg.vvae_weights, h3::VideoVaeLoadMode::DecoderOnly))
+                    throw std::runtime_error("VideoVae::load (die1 dec) failed: " + vvae1.last_error());
+            }
         } catch (...) {
-            err1 = std::current_exception();
+            auto ep = std::current_exception();
+            if (wav_ready_p && !wav_signaled) {
+                wav_ready_p->set_exception(ep);
+            }
+            throw;
         }
     };
 
+    std::promise<void> wav_promise;
+    std::shared_future<void> wav_future = wav_promise.get_future().share();
     if (cfg.serial_decode) {
-        run_vdec();
-        if (err0) std::rethrow_exception(err0);
-        run_adec();
-        if (err1) std::rethrow_exception(err1);
-    } else {
-        std::thread th0(run_vdec);
-        std::thread th1(run_adec);
+        run_adec_and_prep_die1(&wav_promise);
+        if (!vvae0.load(env, 0, cfg.vvae_weights, h3::VideoVaeLoadMode::DecoderOnly))
+            throw std::runtime_error("VideoVae::load (die0 dec) failed: " + vvae0.last_error());
+    } else if (!use_2die_vdec) {
+        std::thread th0([&]() {
+            try {
+                if (!vvae0.load(env, 0, cfg.vvae_weights, h3::VideoVaeLoadMode::DecoderOnly))
+                    throw std::runtime_error("VideoVae::load (die0 dec) failed: " + vvae0.last_error());
+            } catch (...) { err0 = std::current_exception(); }
+        });
+        std::thread th1([&]() {
+            try { run_adec_and_prep_die1(&wav_promise); }
+            catch (...) { err1 = std::current_exception(); }
+        });
         th0.join();
         th1.join();
         if (err0) std::rethrow_exception(err0);
         if (err1) std::rethrow_exception(err1);
+    } else {
+        // Fast Die 0 DecoderOnly load (~1s); Die 1 Audio VAE + vvae1 load overlaps inside decode_multi_die_stream.
+        if (!vvae0.load(env, 0, cfg.vvae_weights, h3::VideoVaeLoadMode::DecoderOnly))
+            throw std::runtime_error("VideoVae::load (die0 dec) failed: " + vvae0.last_error());
     }
 
-    // Write 32 kHz stereo WAV
-    std::string wav_path = (fs::path(cfg.work_dir) / "audio_32k.wav").string();
-    if (!h3::AudioVae::write_wav_stereo_32k(wav_path, aout.samples.data(), aout.length))
-        throw std::runtime_error("write_wav_stereo_32k failed: " + wav_path);
-
-    // Pipe RGB24 frames into ffmpeg and mux with WAV -> H.264 + AAC MP4
-    WallTimer mux_tm;
-    const int64_t F = vout.F, H = vout.H, W = vout.W;
-    const int64_t HW = H * W;
-    auto sp = SubprocessPipe::spawn({
-        "ffmpeg", "-y", "-v", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgb24",
-        "-s", std::to_string(W) + "x" + std::to_string(H),
-        "-r", "24", "-i", "-",
-        "-i", normalize_ffmpeg_path(wav_path),
-        "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "32000", "-ac", "2",
-        "-shortest", "-movflags", "+faststart",
-        normalize_ffmpeg_path(cfg.out_mp4)
-    }, /*write_stdin=*/true);
-    std::vector<uint8_t> frame_u8(static_cast<size_t>(HW * 3));
-    auto to_u8 = [](float v) -> uint8_t {
-        float c = std::max(0.0f, std::min(1.0f, v));
-        return static_cast<uint8_t>(std::lround(c * 255.0f));
+    // Stream Video VAE RGB24 chunks directly into ffmpeg stdin and mux with WAV -> H.264 + AAC MP4.
+    const int64_t H = static_cast<int64_t>(Hh) * 16;
+    const int64_t W = static_cast<int64_t>(Ww) * 16;
+    SubprocessPipe sp;
+    bool sp_started = false;
+    auto ensure_ffmpeg_started = [&]() {
+        if (sp_started) return;
+        wav_future.get(); // ensure WAV file is flushed on disk before ffmpeg opens it
+        sp = SubprocessPipe::spawn({
+            "ffmpeg", "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
+            "-s", std::to_string(W) + "x" + std::to_string(H),
+            "-r", "24", "-i", "-",
+            "-i", normalize_ffmpeg_path(wav_path),
+            "-c:v", "libx264", "-preset", "medium", "-crf", "16", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "32000", "-ac", "2",
+            "-shortest", "-movflags", "+faststart",
+            normalize_ffmpeg_path(cfg.out_mp4)
+        }, /*write_stdin=*/true);
+        sp_started = true;
     };
-    for (int64_t f = 0; f < F; ++f) {
-        const float* rp = vout.rgb.data() + (0 * F + f) * HW;
-        const float* gp = vout.rgb.data() + (1 * F + f) * HW;
-        const float* bp = vout.rgb.data() + (2 * F + f) * HW;
-        for (int64_t p = 0; p < HW; ++p) {
-            frame_u8[p * 3 + 0] = to_u8(rp[p]);
-            frame_u8[p * 3 + 1] = to_u8(gp[p]);
-            frame_u8[p * 3 + 2] = to_u8(bp[p]);
+
+    int64_t F = 0;
+    double mux_s = 0.0;
+    bool pipe_failed = false;
+    auto stream_cb = [&](const uint8_t* rgb24, int64_t num_frames, int64_t ch_h, int64_t ch_w) -> bool {
+        if (ch_h != H || ch_w != W) {
+            pipe_failed = true;
+            return false;
         }
-        if (std::fwrite(frame_u8.data(), 1, frame_u8.size(), sp.stream) != frame_u8.size()) {
-            sp.close_and_wait();
-            throw std::runtime_error("fwrite to ffmpeg pipe failed at frame " + std::to_string(f));
+        ensure_ffmpeg_started();
+        const size_t nbytes = static_cast<size_t>(num_frames) * static_cast<size_t>(H) *
+                              static_cast<size_t>(W) * 3u;
+        WallTimer wt;
+        const bool ok = (std::fwrite(rgb24, 1, nbytes, sp.stream) == nbytes);
+        mux_s += wt.elapsed_s();
+        if (!ok) {
+            pipe_failed = true;
+            return false;
         }
+        F += num_frames;
+        return true;
+    };
+
+    double ds = 0.0;
+    int64_t decoded_frames = 0;
+    std::string multi_err;
+    bool dec_ok = false;
+    if (use_2die_vdec) {
+        dec_ok = h3::VideoVae::decode_multi_die_stream(
+            env, vvae0, vvae1, x_video.data(), 1, T, Hh, Ww, stream_cb, &decoded_frames, &multi_err, &ds,
+            [&]() { run_adec_and_prep_die1(&wav_promise); });
+    } else {
+        dec_ok = vvae0.decode_stream(env, 0, x_video.data(), 1, T, Hh, Ww, stream_cb, &decoded_frames, &ds);
     }
-    int rc = sp.close_and_wait();
+    vvae0.unload();
+    if (use_2die_vdec) vvae1.unload();
+    t_vdec_s = vdec_total_tm.elapsed_s();
+
+    int rc = 0;
+    if (sp_started) {
+        WallTimer flush_tm;
+        rc = sp.close_and_wait();
+        mux_s += flush_tm.elapsed_s();
+    }
+
+    if (!dec_ok) {
+        std::string err = pipe_failed ? "fwrite to ffmpeg pipe failed during Video VAE streaming"
+                                      : ("VideoVae decode failed: " +
+                                         (!multi_err.empty() ? multi_err : vvae0.last_error()));
+        throw std::runtime_error(err);
+    }
     if (rc != 0) throw std::runtime_error("ffmpeg mux exited with status " + std::to_string(rc));
-    double mux_s = mux_tm.elapsed_s();
+
+    std::fprintf(stderr, "[phase3][%s] Video VAE Dec (stream) done: [1,3,%ld,%ld,%ld] (decode=%.2fs, total=%.2fs, mux=%.2fs)\n",
+                 use_2die_vdec ? "2die" : "die0", F, H, W, ds, t_vdec_s, mux_s);
 
     {
         std::ofstream tf(fs::path(cfg.work_dir) / "phase3_timing.json");

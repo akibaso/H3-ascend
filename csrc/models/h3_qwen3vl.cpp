@@ -17,100 +17,24 @@
 namespace h3 {
 namespace {
 
-// Self-contained FIPS 180-4 SHA-256 (zero external deps).
-class Sha256 {
-public:
-    Sha256() {
-        h_[0] = 0x6a09e667u; h_[1] = 0xbb67ae85u; h_[2] = 0x3c6ef372u; h_[3] = 0xa54ff53au;
-        h_[4] = 0x510e527fu; h_[5] = 0x9b05688cu; h_[6] = 0x1f83d9abu; h_[7] = 0x5be0cd19u;
-    }
-    void update(const void* data, size_t len) {
-        const uint8_t* p = static_cast<const uint8_t*>(data);
-        total_bits_ += static_cast<uint64_t>(len) * 8ULL;
-        while (len > 0) {
-            size_t take = std::min(len, 64 - buf_len_);
-            std::memcpy(buf_ + buf_len_, p, take);
-            buf_len_ += take; p += take; len -= take;
-            if (buf_len_ == 64) { transform(buf_); buf_len_ = 0; }
-        }
-    }
-    std::array<uint8_t, 32> finalize() {
-        buf_[buf_len_++] = 0x80;
-        if (buf_len_ > 56) {
-            std::memset(buf_ + buf_len_, 0, 64 - buf_len_);
-            transform(buf_);
-            buf_len_ = 0;
-        }
-        std::memset(buf_ + buf_len_, 0, 56 - buf_len_);
-        for (int i = 0; i < 8; ++i) {
-            buf_[56 + i] = static_cast<uint8_t>((total_bits_ >> (56 - 8 * i)) & 0xFFu);
-        }
-        transform(buf_);
-        std::array<uint8_t, 32> out{};
-        for (int i = 0; i < 8; ++i) {
-            out[i * 4 + 0] = static_cast<uint8_t>((h_[i] >> 24) & 0xFFu);
-            out[i * 4 + 1] = static_cast<uint8_t>((h_[i] >> 16) & 0xFFu);
-            out[i * 4 + 2] = static_cast<uint8_t>((h_[i] >> 8) & 0xFFu);
-            out[i * 4 + 3] = static_cast<uint8_t>(h_[i] & 0xFFu);
-        }
-        return out;
-    }
+using Sha256 = h3m2::Sha256;
 
-private:
-    static inline uint32_t rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
-    void transform(const uint8_t block[64]) {
-        static const uint32_t k[64] = {
-            0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
-            0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
-            0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
-            0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
-            0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
-            0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
-            0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
-            0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
-        };
-        uint32_t w[64];
-        for (int i = 0; i < 16; ++i) {
-            w[i] = (static_cast<uint32_t>(block[i * 4]) << 24) |
-                   (static_cast<uint32_t>(block[i * 4 + 1]) << 16) |
-                   (static_cast<uint32_t>(block[i * 4 + 2]) << 8) |
-                   static_cast<uint32_t>(block[i * 4 + 3]);
-        }
-        for (int i = 16; i < 64; ++i) {
-            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        }
-        uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3];
-        uint32_t e = h_[4], f = h_[5], g = h_[6], hh = h_[7];
-        for (int i = 0; i < 64; ++i) {
-            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-            uint32_t ch = (e & f) ^ ((~e) & g);
-            uint32_t t1 = hh + S1 + ch + k[i] + w[i];
-            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            uint32_t t2 = S0 + maj;
-            hh = g; g = f; f = e; e = d + t1;
-            d = c; c = b; b = a; a = t1 + t2;
-        }
-        h_[0] += a; h_[1] += b; h_[2] += c; h_[3] += d;
-        h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += hh;
-    }
-    uint32_t h_[8]{};
-    uint8_t buf_[64]{};
-    size_t buf_len_ = 0;
-    uint64_t total_bits_ = 0;
+// Unified H3CND003 header (88 bytes, little-endian, no padding).
+// Trailing 32 bytes of the file are SHA-256 over [0 .. file_size - 32).
+struct H3CondV3Header {
+    char magic[8];                // "H3CND003"
+    uint32_t version;             // 3
+    uint32_t hidden_dim;          // 5120
+    uint32_t latent_c;            // 24
+    uint32_t dtype;               // 0 = FP32
+    uint32_t text_len;
+    uint32_t n_refs;
+    uint32_t ref_image_mode;
+    uint8_t weight_fingerprint[16];
+    uint8_t prompt_sha256[32];
+    uint32_t reserved;            // 0
 };
-
-struct H3CondHeader {
-    char magic[8];
-    uint32_t version;
-    uint32_t seq_len;
-    uint32_t hidden_dim;
-    uint32_t reserved;
-    uint8_t sha256[32];
-};
-static_assert(sizeof(H3CondHeader) == 56, "H3CondHeader size mismatch");
+static_assert(sizeof(H3CondV3Header) == 88, "H3CondV3Header size mismatch");
 
 // Bilinear resize [H, W, 3] -> [out_h, out_w, 3], matching torch F.interpolate(mode=bilinear, align_corners=False).
 std::vector<float> bilinear_resize_hwc(const float* src, int64_t in_h, int64_t in_w,
@@ -162,10 +86,17 @@ void linear_f16_bias(DieContext& dc, const void* x, const void* w, const void* b
 Qwen3VL::~Qwen3VL() { unload(); }
 
 void Qwen3VL::unload() {
+    auto alive = env_alive_.lock();
+    if (alive && alive->load(std::memory_order_acquire) &&
+        env_ && env_->is_initialized() && die_ >= 0 && die_ < env_->num_dies()) {
+        h3m2::clear_m2_op_cache(env_->die(die_));
+    }
     release_device();
     embed_tokens_host_ = nullptr;
     pos_embed_host_ = nullptr;
     loader_.close();
+    env_ = nullptr;
+    env_alive_.reset();
 }
 
 void Qwen3VL::release_device() {
@@ -202,10 +133,14 @@ void Qwen3VL::smart_resize(int64_t h, int64_t w, int64_t& out_h, int64_t& out_w,
 }
 
 std::array<uint8_t, 32> Qwen3VL::compute_key_sha256(const std::vector<int64_t>& token_ids,
-                                                    const std::vector<Qwen3VLImage>& images) {
+                                                    const std::vector<Qwen3VLImage>& images,
+                                                    const std::array<uint8_t, 16>& weight_fingerprint,
+                                                    uint32_t ref_image_mode) {
     Sha256 s;
-    const char tag[] = "H3COND_QWEN3VL_V1";
+    const char tag[] = "H3COND_QWEN3VL_V3";
     s.update(tag, sizeof(tag) - 1);
+    s.update(weight_fingerprint.data(), weight_fingerprint.size());
+    s.update(&ref_image_mode, sizeof(ref_image_mode));
     uint64_t nt = token_ids.size();
     s.update(&nt, sizeof(nt));
     if (!token_ids.empty()) s.update(token_ids.data(), token_ids.size() * sizeof(int64_t));
@@ -216,7 +151,13 @@ std::array<uint8_t, 32> Qwen3VL::compute_key_sha256(const std::vector<int64_t>& 
         s.update(&img.width, sizeof(img.width));
         if (!img.rgb.empty()) s.update(img.rgb.data(), img.rgb.size() * sizeof(float));
     }
-    return s.finalize();
+    return s.final_bytes();
+}
+
+std::array<uint8_t, 32> Qwen3VL::compute_key_sha256(const std::vector<int64_t>& token_ids,
+                                                    const std::vector<Qwen3VLImage>& images) {
+    std::array<uint8_t, 16> zero_fp{};
+    return compute_key_sha256(token_ids, images, zero_fp, 0u);
 }
 
 std::string Qwen3VL::sha256_hex(const std::array<uint8_t, 32>& digest) {
@@ -227,62 +168,28 @@ std::string Qwen3VL::sha256_hex(const std::array<uint8_t, 32>& digest) {
 }
 
 bool Qwen3VL::save_h3cond(const std::string& path, const Qwen3VLOut& cond) {
-    if (!cond.ok || cond.seq_len <= 0 || cond.hidden_dim <= 0) return false;
-    if (cond.text_embeds.size() != static_cast<size_t>(cond.seq_len * cond.hidden_dim)) return false;
+    if (!cond.ok || cond.seq_len <= 0 || cond.hidden_dim != 5120) return false;
+    if (cond.text_embeds.size() != static_cast<size_t>(cond.seq_len) * 5120u) return false;
     if (cond.token_tags.size() != static_cast<size_t>(cond.seq_len)) return false;
-    const std::string tmp_path = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
-    {
-        std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!f) return false;
-        H3CondHeader hdr{};
-        std::memcpy(hdr.magic, "H3COND01", 8);
-        hdr.version = 1;
-        hdr.seq_len = static_cast<uint32_t>(cond.seq_len);
-        hdr.hidden_dim = static_cast<uint32_t>(cond.hidden_dim);
-        hdr.reserved = 0;
-        std::memcpy(hdr.sha256, cond.sha256.data(), 32);
-        f.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
-        f.write(reinterpret_cast<const char*>(cond.text_embeds.data()),
-                static_cast<std::streamsize>(cond.text_embeds.size() * sizeof(float)));
-        f.write(reinterpret_cast<const char*>(cond.token_tags.data()),
-                static_cast<std::streamsize>(cond.token_tags.size() * sizeof(int64_t)));
-        f.flush();
-        if (!f.good()) {
-            std::remove(tmp_path.c_str());
-            return false;
-        }
-    }
-    if (std::rename(tmp_path.c_str(), path.c_str()) != 0) {
-        std::remove(tmp_path.c_str());
-        return false;
-    }
-    return true;
+    H3CondCache cache;
+    cache.text_len = cond.seq_len;
+    cache.text_embeds = cond.text_embeds;
+    cache.token_tags = cond.token_tags;
+    cache.sha256 = cond.sha256;
+    return h3::save_h3cond(path, cache);
 }
 
 bool Qwen3VL::load_h3cond(const std::string& path, QwenConditioning& cond,
                           const std::array<uint8_t, 32>* expected_sha256) {
     cond.ok = false;
-    std::ifstream f(path, std::ios::binary);
-    if (!f) return false;
-    H3CondHeader hdr{};
-    f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr));
-    if (!f || std::memcmp(hdr.magic, "H3COND01", 8) != 0 || hdr.version != 1 ||
-        hdr.seq_len == 0 || hdr.hidden_dim == 0) {
-        return false;
-    }
-    if (expected_sha256 && std::memcmp(hdr.sha256, expected_sha256->data(), 32) != 0) {
-        return false;
-    }
-    cond.seq_len = hdr.seq_len;
-    cond.hidden_dim = hdr.hidden_dim;
-    std::memcpy(cond.sha256.data(), hdr.sha256, 32);
-    cond.text_embeds.resize(static_cast<size_t>(cond.seq_len * cond.hidden_dim));
-    cond.token_tags.resize(static_cast<size_t>(cond.seq_len));
-    f.read(reinterpret_cast<char*>(cond.text_embeds.data()),
-           static_cast<std::streamsize>(cond.text_embeds.size() * sizeof(float)));
-    f.read(reinterpret_cast<char*>(cond.token_tags.data()),
-           static_cast<std::streamsize>(cond.token_tags.size() * sizeof(int64_t)));
-    if (!f) return false;
+    H3CondCache cache;
+    if (!h3::load_h3cond(path, cache)) return false;
+    if (expected_sha256 && cache.sha256 != *expected_sha256) return false;
+    cond.seq_len = cache.text_len;
+    cond.hidden_dim = 5120;
+    cond.sha256 = cache.sha256;
+    cond.text_embeds = std::move(cache.text_embeds);
+    cond.token_tags = std::move(cache.token_tags);
     cond.ok = true;
     return true;
 }
@@ -298,6 +205,9 @@ bool Qwen3VL::load(AclEnv& env, int die, const std::string& h3bin_path) {
     auto& dc = env.die(die);
     dc.set_current();
     die_ = die;
+    env_ = &env;
+    env_alive_ = env.alive_token();
+    op_cache_.set_evict_sync([&env](int d) { env.die(d).sync_compute(); });
 
     for (const auto& tv : loader_.tensors()) {
         if (tv.name == "model.embed_tokens.weight") {
@@ -563,33 +473,53 @@ Qwen3VL::VisionEncoded Qwen3VL::run_vision_single(DieContext& dc, const Qwen3VLI
         }
     }
 
-    // 4. Patch embed + pos_embed on NPU.
-    h3m2::DevBuf d_patch  = h3m2::alloc_dev(dc.device_id, patches.size() * sizeof(uint16_t));
-    h3m2::DevBuf d_pos    = h3m2::alloc_dev(dc.device_id, pos_f16.size() * sizeof(uint16_t));
-    h3m2::DevBuf d_x      = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * Dv) * sizeof(uint16_t));
-    h3m2::DevBuf d_norm   = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * Dv) * sizeof(uint16_t));
-    h3m2::DevBuf d_mean   = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v) * sizeof(float));
-    h3m2::DevBuf d_rstd   = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v) * sizeof(float));
-    h3m2::DevBuf d_qkv    = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * 3 * Dv) * sizeof(uint16_t));
-    h3m2::DevBuf d_q      = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(Hv * S_v * Dh_pad) * sizeof(uint16_t));
-    h3m2::DevBuf d_k      = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(Hv * S_v * Dh_pad) * sizeof(uint16_t));
-    h3m2::DevBuf d_v      = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(Hv * S_v * Dh_pad) * sizeof(uint16_t));
-    h3m2::DevBuf d_ao     = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(Hv * S_v * Dh_pad) * sizeof(uint16_t));
-    h3m2::DevBuf d_ao_bs  = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * Dv) * sizeof(uint16_t));
-    h3m2::DevBuf d_out    = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * Dv) * sizeof(uint16_t));
-    h3m2::DevBuf d_mlp    = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * MLP) * sizeof(uint16_t));
+    // 4. Patch embed + pos_embed + on-chip RoPE tables (L1-4: 0 syncs across 27 vision layers).
+    // Ascend 310P aclnnRotaryPositionEmbedding supports d in {32, 64, 96, 128}, not Dh=72.
+    // Pad each 36-elem half to 64 -> [x_lo(36), 0(28), x_hi(36), 0(28)] (128 elems) with matching
+    // [cos36, 0(28), cos36, 0(28)] / [sin36, 0(28), sin36, 0(28)]. mode=0 produces
+    // [y_lo(36), 0(28), y_hi(36), 0(28)] directly in Dh_pad=128, whose Q@K^T dot product is
+    // algebraically identical to Dh=72 while using the native d=128 hardware RoPE kernel.
+    std::vector<uint16_t> vis_cos_f16(static_cast<size_t>(S_v * Dh_pad), 0);
+    std::vector<uint16_t> vis_sin_f16(static_cast<size_t>(S_v * Dh_pad), 0);
+    for (int64_t s = 0; s < S_v; ++s) {
+        const float* cp = vis_cos.data() + static_cast<size_t>(s) * 36;
+        const float* sp = vis_sin.data() + static_cast<size_t>(s) * 36;
+        uint16_t* cdst = vis_cos_f16.data() + static_cast<size_t>(s) * Dh_pad;
+        uint16_t* sdst = vis_sin_f16.data() + static_cast<size_t>(s) * Dh_pad;
+        for (int d = 0; d < 36; ++d) {
+            const uint16_t ch = h3m2::f32_to_f16(cp[d]);
+            const uint16_t sh = h3m2::f32_to_f16(sp[d]);
+            cdst[d] = ch; cdst[64 + d] = ch;
+            sdst[d] = sh; sdst[64 + d] = sh;
+        }
+    }
+
+    h3m2::DevBuf d_patch    = h3m2::alloc_dev(dc.device_id, patches.size() * sizeof(uint16_t));
+    h3m2::DevBuf d_pos      = h3m2::alloc_dev(dc.device_id, pos_f16.size() * sizeof(uint16_t));
+    h3m2::DevBuf d_vis_cos  = h3m2::alloc_dev(dc.device_id, vis_cos_f16.size() * sizeof(uint16_t));
+    h3m2::DevBuf d_vis_sin  = h3m2::alloc_dev(dc.device_id, vis_sin_f16.size() * sizeof(uint16_t));
+    h3m2::DevBuf d_x        = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * Dv) * sizeof(uint16_t));
+    h3m2::DevBuf d_norm     = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * Dv) * sizeof(uint16_t));
+    h3m2::DevBuf d_mean     = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v) * sizeof(float));
+    h3m2::DevBuf d_rstd     = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v) * sizeof(float));
+    h3m2::DevBuf d_qkv      = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * 3 * Dv) * sizeof(uint16_t));
+    h3m2::DevBuf d_qkv_bn   = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(3 * Hv * S_v * Dh) * sizeof(uint16_t));
+    h3m2::DevBuf d_qk_pad   = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(Hv * S_v * Dh_pad) * sizeof(uint16_t));
+    h3m2::DevBuf d_q        = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(Hv * S_v * Dh_pad) * sizeof(uint16_t));
+    h3m2::DevBuf d_k        = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(Hv * S_v * Dh_pad) * sizeof(uint16_t));
+    h3m2::DevBuf d_v        = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(Hv * S_v * Dh_pad) * sizeof(uint16_t));
+    h3m2::DevBuf d_ao       = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(Hv * S_v * Dh_pad) * sizeof(uint16_t));
+    h3m2::DevBuf d_ao_unpad = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(Hv * S_v * Dh) * sizeof(uint16_t));
+    h3m2::DevBuf d_ao_bs    = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * Dv) * sizeof(uint16_t));
+    h3m2::DevBuf d_out      = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * Dv) * sizeof(uint16_t));
+    h3m2::DevBuf d_mlp      = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S_v * MLP) * sizeof(uint16_t));
 
     h3m2::h2d(dc.device_id, d_patch.ptr, patches.data(), patches.size() * sizeof(uint16_t));
     h3m2::h2d(dc.device_id, d_pos.ptr, pos_f16.data(), pos_f16.size() * sizeof(uint16_t));
+    h3m2::h2d(dc.device_id, d_vis_cos.ptr, vis_cos_f16.data(), vis_cos_f16.size() * sizeof(uint16_t));
+    h3m2::h2d(dc.device_id, d_vis_sin.ptr, vis_sin_f16.data(), vis_sin_f16.size() * sizeof(uint16_t));
     linear_f16_bias(dc, d_patch.ptr, patch_embed_w_, patch_embed_b_, d_x.ptr, S_v, 1536, Dv);
     h3m2::add_op(dc, d_x.ptr, d_pos.ptr, d_x.ptr, ACL_FLOAT16, {S_v, Dv});
-
-    std::vector<uint16_t> qkv_h(static_cast<size_t>(S_v * 3 * Dv));
-    std::vector<uint16_t> q_bn(static_cast<size_t>(Hv * S_v * Dh_pad), 0);
-    std::vector<uint16_t> k_bn(static_cast<size_t>(Hv * S_v * Dh_pad), 0);
-    std::vector<uint16_t> v_bn(static_cast<size_t>(Hv * S_v * Dh_pad), 0);
-    std::vector<uint16_t> ao_bn(static_cast<size_t>(Hv * S_v * Dh_pad));
-    std::vector<uint16_t> ao_bs(static_cast<size_t>(S_v * Dv));
 
     VisionEncoded enc;
     enc.grid_t = 1;
@@ -597,58 +527,40 @@ Qwen3VL::VisionEncoded Qwen3VL::run_vision_single(DieContext& dc, const Qwen3VLI
     enc.grid_w = gw;
     enc.n_vis  = (gh / 2) * (gw / 2);
 
+    const size_t qkv_plane_bytes = static_cast<size_t>(Hv * S_v * Dh) * sizeof(uint16_t);
+    void* d_q_raw = d_qkv_bn.ptr;
+    void* d_k_raw = static_cast<uint8_t*>(d_qkv_bn.ptr) + qkv_plane_bytes;
+    void* d_v_raw = static_cast<uint8_t*>(d_qkv_bn.ptr) + 2u * qkv_plane_bytes;
+
     const double vis_scale = 1.0 / std::sqrt(static_cast<double>(Dh));
     for (int i = 0; i < 27; ++i) {
         const VisionBlock& b = vis_blocks_[i];
         h3m2::layer_norm_2d(dc, d_x.ptr, b.norm1_w, b.norm1_b, 1e-6, d_norm.ptr, d_mean.ptr, d_rstd.ptr,
                             ACL_FLOAT16, S_v, Dv);
         linear_f16_bias(dc, d_norm.ptr, b.qkv_w, b.qkv_b, d_qkv.ptr, S_v, Dv, 3 * Dv);
-        dc.sync_compute();
-        h3m2::d2h(dc.device_id, qkv_h.data(), d_qkv.ptr, qkv_h.size() * sizeof(uint16_t));
 
-        // qkv is [S_v, 3, Hv=16, Dh=72]. Apply split-half 2D RoPE to Q/K and pack BNSD [16, S_v, 128] (zero-padded).
-        for (int64_t s = 0; s < S_v; ++s) {
-            const float* cp = vis_cos.data() + static_cast<size_t>(s) * 36;
-            const float* sp = vis_sin.data() + static_cast<size_t>(s) * 36;
-            const uint16_t* row = qkv_h.data() + static_cast<size_t>(s) * (3 * Dv);
-            for (int64_t h = 0; h < Hv; ++h) {
-                const uint16_t* q_src = row + static_cast<size_t>(0 * Dv + h * Dh);
-                const uint16_t* k_src = row + static_cast<size_t>(1 * Dv + h * Dh);
-                const uint16_t* v_src = row + static_cast<size_t>(2 * Dv + h * Dh);
-                uint16_t* q_dst = q_bn.data() + (static_cast<size_t>(h) * S_v + s) * Dh_pad;
-                uint16_t* k_dst = k_bn.data() + (static_cast<size_t>(h) * S_v + s) * Dh_pad;
-                uint16_t* v_dst = v_bn.data() + (static_cast<size_t>(h) * S_v + s) * Dh_pad;
-                for (int d = 0; d < 36; ++d) {
-                    const float c = cp[d], sn = sp[d];
-                    const float qa = h3m2::f16_to_f32(q_src[d]);
-                    const float qb = h3m2::f16_to_f32(q_src[36 + d]);
-                    q_dst[d]      = h3m2::f32_to_f16(qa * c - qb * sn);
-                    q_dst[36 + d] = h3m2::f32_to_f16(qb * c + qa * sn);
-                    const float ka = h3m2::f16_to_f32(k_src[d]);
-                    const float kb = h3m2::f16_to_f32(k_src[36 + d]);
-                    k_dst[d]      = h3m2::f32_to_f16(ka * c - kb * sn);
-                    k_dst[36 + d] = h3m2::f32_to_f16(kb * c + ka * sn);
-                }
-                std::memcpy(v_dst, v_src, Dh * sizeof(uint16_t));
-            }
-        }
-        h3m2::h2d(dc.device_id, d_q.ptr, q_bn.data(), q_bn.size() * sizeof(uint16_t));
-        h3m2::h2d(dc.device_id, d_k.ptr, k_bn.data(), k_bn.size() * sizeof(uint16_t));
-        h3m2::h2d(dc.device_id, d_v.ptr, v_bn.data(), v_bn.size() * sizeof(uint16_t));
+        // On-chip [S_v, 3, Hv, Dh] -> [3, Hv, S_v, Dh] + split-half pad {2,36}->{2,64} + native d=128 RoPE.
+        h3m2::permute_4d(dc, d_qkv.ptr, d_qkv_bn.ptr, ACL_FLOAT16,
+                         {S_v, 3, Hv, Dh}, {1, 2, 0, 3}, {3, Hv, S_v, Dh});
+        h3m2::constant_pad_nd(dc, d_q_raw, {Hv, S_v, 2, 36}, {0, 28}, 0.0f,
+                              d_qk_pad.ptr, {Hv, S_v, 2, 64}, ACL_FLOAT16);
+        h3m2::rotary_pos_emb(dc, d_qk_pad.ptr, d_vis_cos.ptr, d_vis_sin.ptr, d_q.ptr,
+                             {1, Hv, S_v, Dh_pad}, {1, 1, S_v, Dh_pad}, ACL_FLOAT16, 0);
+        h3m2::constant_pad_nd(dc, d_k_raw, {Hv, S_v, 2, 36}, {0, 28}, 0.0f,
+                              d_qk_pad.ptr, {Hv, S_v, 2, 64}, ACL_FLOAT16);
+        h3m2::rotary_pos_emb(dc, d_qk_pad.ptr, d_vis_cos.ptr, d_vis_sin.ptr, d_k.ptr,
+                             {1, Hv, S_v, Dh_pad}, {1, 1, S_v, Dh_pad}, ACL_FLOAT16, 0);
+        h3m2::constant_pad_nd(dc, d_v_raw, {1, Hv, S_v, Dh}, {0, Dh_pad - Dh}, 0.0f,
+                              d_v.ptr, {1, Hv, S_v, Dh_pad}, ACL_FLOAT16);
+
         h3m2::pfa_bnsd(dc, d_q.ptr, d_k.ptr, d_v.ptr, nullptr, d_ao.ptr,
                        Hv, S_v, S_v, Dh_pad, Hv, vis_scale, /*causal=*/false);
-        dc.sync_compute();
-        h3m2::d2h(dc.device_id, ao_bn.data(), d_ao.ptr, ao_bn.size() * sizeof(uint16_t));
 
-        // Unpad [Hv, S_v, 128] -> [S_v, Hv*72=1152].
-        for (int64_t s = 0; s < S_v; ++s) {
-            uint16_t* dst = ao_bs.data() + static_cast<size_t>(s) * Dv;
-            for (int64_t h = 0; h < Hv; ++h) {
-                const uint16_t* src = ao_bn.data() + (static_cast<size_t>(h) * S_v + s) * Dh_pad;
-                std::memcpy(dst + h * Dh, src, Dh * sizeof(uint16_t));
-            }
-        }
-        h3m2::h2d(dc.device_id, d_ao_bs.ptr, ao_bs.data(), ao_bs.size() * sizeof(uint16_t));
+        // On-chip unpad [1, Hv, S_v, 128] -> [1, Hv, S_v, 72] -> [1, S_v, Hv, 72].
+        h3m2::slice_dim(dc, d_ao.ptr, {1, Hv, S_v, Dh_pad}, 3, 0, Dh,
+                        d_ao_unpad.ptr, {1, Hv, S_v, Dh}, ACL_FLOAT16);
+        h3m2::permute_4d(dc, d_ao_unpad.ptr, d_ao_bs.ptr, ACL_FLOAT16,
+                         {1, Hv, S_v, Dh}, {0, 2, 1, 3}, {1, S_v, Hv, Dh});
         linear_f16_bias(dc, d_ao_bs.ptr, b.proj_w, b.proj_b, d_out.ptr, S_v, Dv, Dv);
         h3m2::add_op(dc, d_x.ptr, d_out.ptr, d_x.ptr, ACL_FLOAT16, {S_v, Dv});
 
@@ -853,12 +765,36 @@ bool Qwen3VL::encode_tokens(AclEnv& env, int die,
             }
         }
 
-        std::vector<uint16_t> q_h(static_cast<size_t>(S * H * Dh));
-        std::vector<uint16_t> k_h(static_cast<size_t>(S * H_kv * Dh));
-        std::vector<uint16_t> v_h(static_cast<size_t>(S * H_kv * Dh));
-        std::vector<uint16_t> q_bn_h(static_cast<size_t>(H * S_pad * Dh), 0);
-        std::vector<uint16_t> k_bn_h(static_cast<size_t>(H_kv * S_pad * Dh), 0);
-        std::vector<uint16_t> v_bn_h(static_cast<size_t>(H_kv * S_pad * Dh), 0);
+        // On-chip 3D mRoPE tables + transpose/pad buffers (L1-4: 0 syncs across 50 LM layers).
+        std::vector<uint16_t> lm_cos_f16(static_cast<size_t>(S * Dh));
+        std::vector<uint16_t> lm_sin_f16(static_cast<size_t>(S * Dh));
+        for (int64_t s = 0; s < S; ++s) {
+            const float* cp = lm_cos.data() + static_cast<size_t>(s) * 64;
+            const float* sp = lm_sin.data() + static_cast<size_t>(s) * 64;
+            uint16_t* cdst = lm_cos_f16.data() + static_cast<size_t>(s) * Dh;
+            uint16_t* sdst = lm_sin_f16.data() + static_cast<size_t>(s) * Dh;
+            for (int d = 0; d < 64; ++d) {
+                const uint16_t ch = h3m2::f32_to_f16(cp[d]);
+                const uint16_t sh = h3m2::f32_to_f16(sp[d]);
+                cdst[d] = ch; cdst[64 + d] = ch;
+                sdst[d] = sh; sdst[64 + d] = sh;
+            }
+        }
+        h3m2::DevBuf d_lm_cos = h3m2::alloc_dev(dc.device_id, lm_cos_f16.size() * sizeof(uint16_t));
+        h3m2::DevBuf d_lm_sin = h3m2::alloc_dev(dc.device_id, lm_sin_f16.size() * sizeof(uint16_t));
+        h3m2::h2d(dc.device_id, d_lm_cos.ptr, lm_cos_f16.data(), lm_cos_f16.size() * sizeof(uint16_t));
+        h3m2::h2d(dc.device_id, d_lm_sin.ptr, lm_sin_f16.data(), lm_sin_f16.size() * sizeof(uint16_t));
+
+        h3m2::DevBuf d_q_rot = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S * H * Dh) * sizeof(uint16_t));
+        h3m2::DevBuf d_k_rot = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(S * H_kv * Dh) * sizeof(uint16_t));
+        h3m2::DevBuf d_q_bn_unpad;
+        h3m2::DevBuf d_k_bn_unpad;
+        h3m2::DevBuf d_v_bn_unpad;
+        if (S_pad > S) {
+            d_q_bn_unpad = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(H * S * Dh) * sizeof(uint16_t));
+            d_k_bn_unpad = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(H_kv * S * Dh) * sizeof(uint16_t));
+            d_v_bn_unpad = h3m2::alloc_dev(dc.device_id, static_cast<size_t>(H_kv * S * Dh) * sizeof(uint16_t));
+        }
 
         // 5. Run 50 LM layers (extract layer-50 output directly, NO final norm).
         for (int i = 0; i < 50; ++i) {
@@ -873,46 +809,36 @@ bool Qwen3VL::encode_tokens(AclEnv& env, int die,
             lr.quant_matmul_nz_b(dc.device_id, d_qi8_d.ptr, d_qsc.ptr, l.k_proj, d_k_bs.ptr, S);
             lr.quant_matmul_nz_b(dc.device_id, d_qi8_d.ptr, d_qsc.ptr, l.v_proj, d_v_bs.ptr, S);
 
-            // Q/K per-head RMSNorm (eps=1e-6) on device.
+            // Q/K per-head RMSNorm (eps=1e-6) + on-chip 3D mRoPE + BSND->BNSD transpose (+ S->S_pad pad).
             h3m2::rms_norm_2d(dc, d_q_bs.ptr, l.q_norm_w, 1e-6, d_q_bs.ptr, d_rstd.ptr, ACL_FLOAT16, S * H, Dh);
             h3m2::rms_norm_2d(dc, d_k_bs.ptr, l.k_norm_w, 1e-6, d_k_bs.ptr, d_rstd.ptr, ACL_FLOAT16, S * H_kv, Dh);
-            dc.sync_compute();
 
-            // Interleaved split-half 3D mRoPE + BSND->BNSD transpose in FP32.
-            h3m2::d2h(dc.device_id, q_h.data(), d_q_bs.ptr, q_h.size() * sizeof(uint16_t));
-            h3m2::d2h(dc.device_id, k_h.data(), d_k_bs.ptr, k_h.size() * sizeof(uint16_t));
-            h3m2::d2h(dc.device_id, v_h.data(), d_v_bs.ptr, v_h.size() * sizeof(uint16_t));
+            h3m2::rotary_pos_emb(dc, d_q_bs.ptr, d_lm_cos.ptr, d_lm_sin.ptr, d_q_rot.ptr,
+                                 {1, S, H, Dh}, {1, S, 1, Dh}, ACL_FLOAT16, 0);
+            h3m2::rotary_pos_emb(dc, d_k_bs.ptr, d_lm_cos.ptr, d_lm_sin.ptr, d_k_rot.ptr,
+                                 {1, S, H_kv, Dh}, {1, S, 1, Dh}, ACL_FLOAT16, 0);
 
-            for (int64_t s = 0; s < S; ++s) {
-                const float* cp = lm_cos.data() + static_cast<size_t>(s) * 64;
-                const float* sp = lm_sin.data() + static_cast<size_t>(s) * 64;
-                for (int64_t h = 0; h < H; ++h) {
-                    const uint16_t* src = q_h.data() + (static_cast<size_t>(s) * H + h) * Dh;
-                    uint16_t* dst = q_bn_h.data() + (static_cast<size_t>(h) * S_pad + s) * Dh;
-                    for (int d = 0; d < 64; ++d) {
-                        const float a = h3m2::f16_to_f32(src[d]);
-                        const float b = h3m2::f16_to_f32(src[64 + d]);
-                        dst[d]      = h3m2::f32_to_f16(a * cp[d] - b * sp[d]);
-                        dst[64 + d] = h3m2::f32_to_f16(b * cp[d] + a * sp[d]);
-                    }
-                }
-                for (int64_t h = 0; h < H_kv; ++h) {
-                    const uint16_t* ksrc = k_h.data() + (static_cast<size_t>(s) * H_kv + h) * Dh;
-                    uint16_t* kdst = k_bn_h.data() + (static_cast<size_t>(h) * S_pad + s) * Dh;
-                    for (int d = 0; d < 64; ++d) {
-                        const float a = h3m2::f16_to_f32(ksrc[d]);
-                        const float b = h3m2::f16_to_f32(ksrc[64 + d]);
-                        kdst[d]      = h3m2::f32_to_f16(a * cp[d] - b * sp[d]);
-                        kdst[64 + d] = h3m2::f32_to_f16(b * cp[d] + a * sp[d]);
-                    }
-                    const uint16_t* vsrc = v_h.data() + (static_cast<size_t>(s) * H_kv + h) * Dh;
-                    uint16_t* vdst = v_bn_h.data() + (static_cast<size_t>(h) * S_pad + s) * Dh;
-                    std::memcpy(vdst, vsrc, Dh * sizeof(uint16_t));
-                }
+            if (S_pad == S) {
+                h3m2::permute_4d(dc, d_q_rot.ptr, d_q_bn.ptr, ACL_FLOAT16,
+                                 {1, S, H, Dh}, {0, 2, 1, 3}, {1, H, S, Dh});
+                h3m2::permute_4d(dc, d_k_rot.ptr, d_k_bn.ptr, ACL_FLOAT16,
+                                 {1, S, H_kv, Dh}, {0, 2, 1, 3}, {1, H_kv, S, Dh});
+                h3m2::permute_4d(dc, d_v_bs.ptr, d_v_bn.ptr, ACL_FLOAT16,
+                                 {1, S, H_kv, Dh}, {0, 2, 1, 3}, {1, H_kv, S, Dh});
+            } else {
+                h3m2::permute_4d(dc, d_q_rot.ptr, d_q_bn_unpad.ptr, ACL_FLOAT16,
+                                 {1, S, H, Dh}, {0, 2, 1, 3}, {1, H, S, Dh});
+                h3m2::permute_4d(dc, d_k_rot.ptr, d_k_bn_unpad.ptr, ACL_FLOAT16,
+                                 {1, S, H_kv, Dh}, {0, 2, 1, 3}, {1, H_kv, S, Dh});
+                h3m2::permute_4d(dc, d_v_bs.ptr, d_v_bn_unpad.ptr, ACL_FLOAT16,
+                                 {1, S, H_kv, Dh}, {0, 2, 1, 3}, {1, H_kv, S, Dh});
+                h3m2::constant_pad_nd(dc, d_q_bn_unpad.ptr, {1, H, S, Dh}, {0, 0, 0, S_pad - S}, 0.0f,
+                                      d_q_bn.ptr, {1, H, S_pad, Dh}, ACL_FLOAT16);
+                h3m2::constant_pad_nd(dc, d_k_bn_unpad.ptr, {1, H_kv, S, Dh}, {0, 0, 0, S_pad - S}, 0.0f,
+                                      d_k_bn.ptr, {1, H_kv, S_pad, Dh}, ACL_FLOAT16);
+                h3m2::constant_pad_nd(dc, d_v_bn_unpad.ptr, {1, H_kv, S, Dh}, {0, 0, 0, S_pad - S}, 0.0f,
+                                      d_v_bn.ptr, {1, H_kv, S_pad, Dh}, ACL_FLOAT16);
             }
-            h3m2::h2d(dc.device_id, d_q_bn.ptr, q_bn_h.data(), q_bn_h.size() * sizeof(uint16_t));
-            h3m2::h2d(dc.device_id, d_k_bn.ptr, k_bn_h.data(), k_bn_h.size() * sizeof(uint16_t));
-            h3m2::h2d(dc.device_id, d_v_bn.ptr, v_bn_h.data(), v_bn_h.size() * sizeof(uint16_t));
 
             // Causal GQA FlashAttention (H=64, H_kv=8, Dh=128) -> K4 BNSD->BSND -> o_proj -> residual.
             h3m2::pfa_bnsd(dc, d_q_bn.ptr, d_k_bn.ptr, d_v_bn.ptr, d_mask.ptr, d_attn_bn.ptr,
@@ -975,9 +901,10 @@ bool Qwen3VL::encode_tokens(AclEnv& env, int die,
 }
 
 bool save_h3cond(const std::string& path, const H3CondCache& cond) {
-    if (cond.text_len <= 0 ||
-        cond.text_embeds.size() != static_cast<size_t>(cond.text_len) * 5120 ||
-        cond.token_tags.size() != static_cast<size_t>(cond.text_len)) {
+    if (cond.text_len <= 0 || cond.text_len > 100000 ||
+        cond.text_embeds.size() != static_cast<size_t>(cond.text_len) * 5120u ||
+        cond.token_tags.size() != static_cast<size_t>(cond.text_len) ||
+        cond.ref_latents.size() > 32u) {
         return false;
     }
     const std::string tmp_path = path + ".tmp." + std::to_string(static_cast<long>(::getpid()));
@@ -989,23 +916,29 @@ bool save_h3cond(const std::string& path, const H3CondCache& cond) {
             h.update(data, n);
             f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(n));
         };
-        const char magic[8] = {'H','3','C','N','D','0','0','2'};
-        const uint32_t version = 2;
-        const uint32_t n_refs = static_cast<uint32_t>(cond.ref_latents.size());
-        write_h(magic, 8);
-        write_h(&version, 4);
-        write_h(&cond.text_len, 4);
-        write_h(&n_refs, 4);
+        H3CondV3Header hdr{};
+        std::memcpy(hdr.magic, "H3CND003", 8);
+        hdr.version = 3u;
+        hdr.hidden_dim = 5120u;
+        hdr.latent_c = 24u;
+        hdr.dtype = 0u;
+        hdr.text_len = static_cast<uint32_t>(cond.text_len);
+        hdr.n_refs = static_cast<uint32_t>(cond.ref_latents.size());
+        hdr.ref_image_mode = cond.ref_image_mode;
+        std::memcpy(hdr.weight_fingerprint, cond.weight_fingerprint.data(), 16);
+        std::memcpy(hdr.prompt_sha256, cond.sha256.data(), 32);
+        hdr.reserved = 0u;
+        write_h(&hdr, sizeof(hdr));
         write_h(cond.text_embeds.data(), cond.text_embeds.size() * sizeof(float));
         write_h(cond.token_tags.data(), cond.token_tags.size() * sizeof(int64_t));
         for (const auto& rl : cond.ref_latents) {
-            if (rl.t <= 0 || rl.h <= 0 || rl.w <= 0) {
+            if (rl.t <= 0 || rl.t > 1024 || rl.h <= 0 || rl.h > 4096 || rl.w <= 0 || rl.w > 4096) {
                 std::remove(tmp_path.c_str());
                 return false;
             }
-            const size_t expected = static_cast<size_t>(24) * static_cast<size_t>(rl.t) *
-                                    static_cast<size_t>(rl.h) * static_cast<size_t>(rl.w);
-            if (rl.latent.size() != expected) {
+            const uint64_t expected = 24ULL * static_cast<uint64_t>(rl.t) *
+                                      static_cast<uint64_t>(rl.h) * static_cast<uint64_t>(rl.w);
+            if (expected > (256ULL * 1024ULL * 1024ULL) || rl.latent.size() != static_cast<size_t>(expected)) {
                 std::remove(tmp_path.c_str());
                 return false;
             }
@@ -1014,7 +947,7 @@ bool save_h3cond(const std::string& path, const H3CondCache& cond) {
             write_h(&rl.w, 4);
             write_h(rl.latent.data(), rl.latent.size() * sizeof(float));
         }
-        auto digest = h.finalize();
+        auto digest = h.final_bytes();
         f.write(reinterpret_cast<const char*>(digest.data()), 32);
         f.flush();
         if (!f.good()) {
@@ -1030,44 +963,81 @@ bool save_h3cond(const std::string& path, const H3CondCache& cond) {
 }
 
 bool load_h3cond(const std::string& path, H3CondCache& cond) {
-    std::ifstream f(path, std::ios::binary);
+    // H5 pre-allocation hardening: check file size, validate header bounds, and verify
+    // streaming SHA-256 over [0 .. file_size - 32) BEFORE allocating any payload buffers.
+    constexpr uint64_t kMaxCondFileBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL; // 4 GiB hard cap
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return false;
-    Sha256 h;
-    auto read_h = [&](void* data, size_t n) -> bool {
-        if (!f.read(reinterpret_cast<char*>(data), static_cast<std::streamsize>(n))) return false;
-        h.update(data, n);
-        return true;
-    };
-    char magic[8] = {};
-    uint32_t version = 0, n_refs = 0;
-    int32_t text_len = 0;
-    if (!read_h(magic, 8) || std::memcmp(magic, "H3CND002", 8) != 0) return false;
-    if (!read_h(&version, 4) || version != 2) return false;
-    if (!read_h(&text_len, 4) || text_len <= 0 || text_len > 100000) return false;
-    if (!read_h(&n_refs, 4) || n_refs > 32) return false;
+    const std::streamoff raw_sz = f.tellg();
+    if (raw_sz < static_cast<std::streamoff>(sizeof(H3CondV3Header) + 32u)) return false;
+    const uint64_t file_size = static_cast<uint64_t>(raw_sz);
+    if (file_size > kMaxCondFileBytes) return false;
+    const uint64_t payload_end = file_size - 32ULL;
 
+    f.seekg(0, std::ios::beg);
+    H3CondV3Header hdr{};
+    if (!f.read(reinterpret_cast<char*>(&hdr), sizeof(hdr))) return false;
+    if (std::memcmp(hdr.magic, "H3CND003", 8) != 0) return false;
+    if (hdr.version != 3u || hdr.hidden_dim != 5120u || hdr.latent_c != 24u || hdr.dtype != 0u) return false;
+    if (hdr.text_len == 0u || hdr.text_len > 100000u || hdr.n_refs > 32u) return false;
+
+    const uint64_t embeds_bytes = static_cast<uint64_t>(hdr.text_len) * 5120ULL * sizeof(float);
+    const uint64_t tags_bytes   = static_cast<uint64_t>(hdr.text_len) * sizeof(int64_t);
+    const uint64_t min_refs_hdr = static_cast<uint64_t>(hdr.n_refs) * 12ULL;
+    const uint64_t min_needed   = static_cast<uint64_t>(sizeof(H3CondV3Header)) + embeds_bytes + tags_bytes + min_refs_hdr;
+    if (min_needed > payload_end) return false;
+
+    // Stream-verify full-file SHA-256 over [0 .. payload_end) with fixed 64 KiB buffer (0 payload alloc).
+    f.seekg(0, std::ios::beg);
+    Sha256 h;
+    std::array<char, 65536> io_buf{};
+    uint64_t rem = payload_end;
+    while (rem > 0) {
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, io_buf.size()));
+        if (!f.read(io_buf.data(), static_cast<std::streamsize>(chunk))) return false;
+        h.update(io_buf.data(), chunk);
+        rem -= chunk;
+    }
+    std::array<uint8_t, 32> stored_file_sha{};
+    if (!f.read(reinterpret_cast<char*>(stored_file_sha.data()), 32)) return false;
+    if (h.final_bytes() != stored_file_sha) return false;
+
+    // Authenticated! Now validate per-ref bounds against remaining file size and materialize.
+    f.seekg(static_cast<std::streamoff>(sizeof(H3CondV3Header)), std::ios::beg);
+    uint64_t pos = sizeof(H3CondV3Header);
     H3CondCache tmp;
-    tmp.text_len = text_len;
-    tmp.text_embeds.resize(static_cast<size_t>(text_len) * 5120);
-    tmp.token_tags.resize(static_cast<size_t>(text_len));
-    if (!read_h(tmp.text_embeds.data(), tmp.text_embeds.size() * sizeof(float))) return false;
-    if (!read_h(tmp.token_tags.data(), tmp.token_tags.size() * sizeof(int64_t))) return false;
-    tmp.ref_latents.resize(n_refs);
-    for (uint32_t i = 0; i < n_refs; ++i) {
+    tmp.text_len = static_cast<int32_t>(hdr.text_len);
+    tmp.ref_image_mode = hdr.ref_image_mode;
+    std::memcpy(tmp.weight_fingerprint.data(), hdr.weight_fingerprint, 16);
+    std::memcpy(tmp.sha256.data(), hdr.prompt_sha256, 32);
+    tmp.text_embeds.resize(static_cast<size_t>(hdr.text_len) * 5120u);
+    tmp.token_tags.resize(static_cast<size_t>(hdr.text_len));
+    if (!f.read(reinterpret_cast<char*>(tmp.text_embeds.data()), static_cast<std::streamsize>(embeds_bytes))) return false;
+    pos += embeds_bytes;
+    if (!f.read(reinterpret_cast<char*>(tmp.token_tags.data()), static_cast<std::streamsize>(tags_bytes))) return false;
+    pos += tags_bytes;
+
+    tmp.ref_latents.resize(hdr.n_refs);
+    for (uint32_t i = 0; i < hdr.n_refs; ++i) {
+        if (pos + 12ULL > payload_end) return false;
         auto& rl = tmp.ref_latents[i];
-        if (!read_h(&rl.t, 4) || !read_h(&rl.h, 4) || !read_h(&rl.w, 4)) return false;
+        if (!f.read(reinterpret_cast<char*>(&rl.t), 4) ||
+            !f.read(reinterpret_cast<char*>(&rl.h), 4) ||
+            !f.read(reinterpret_cast<char*>(&rl.w), 4)) {
+            return false;
+        }
+        pos += 12ULL;
         if (rl.t <= 0 || rl.t > 1024 || rl.h <= 0 || rl.h > 4096 || rl.w <= 0 || rl.w > 4096) return false;
         const uint64_t elems = 24ULL * static_cast<uint64_t>(rl.t) *
                                static_cast<uint64_t>(rl.h) * static_cast<uint64_t>(rl.w);
-        if (elems > (256ULL * 1024ULL * 1024ULL)) return false; // 1 GiB cap per ref latent
+        if (elems > (256ULL * 1024ULL * 1024ULL)) return false;
+        const uint64_t lat_bytes = elems * sizeof(float);
+        if (pos + lat_bytes > payload_end) return false;
         rl.latent.resize(static_cast<size_t>(elems));
-        if (!read_h(rl.latent.data(), rl.latent.size() * sizeof(float))) return false;
+        if (!f.read(reinterpret_cast<char*>(rl.latent.data()), static_cast<std::streamsize>(lat_bytes))) return false;
+        pos += lat_bytes;
     }
-    std::array<uint8_t, 32> stored{};
-    if (!f.read(reinterpret_cast<char*>(stored.data()), 32)) return false;
-    auto computed = h.finalize();
-    if (stored != computed) return false;
-    tmp.sha256 = stored;
+    if (pos != payload_end) return false;
     cond = std::move(tmp);
     return true;
 }

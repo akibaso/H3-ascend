@@ -2,6 +2,7 @@
 
 #include <aclnn/acl_meta.h>
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -28,10 +29,12 @@ struct OpCacheKey {
     int64_t d1 = 0;
     int64_t d2 = 0;
     int64_t d3 = 0;
+    uint32_t scale_bits = 0;
 
     bool operator==(const OpCacheKey& o) const noexcept {
         return die_id == o.die_id && kind == o.kind && flags == o.flags &&
-               d0 == o.d0 && d1 == o.d1 && d2 == o.d2 && d3 == o.d3;
+               d0 == o.d0 && d1 == o.d1 && d2 == o.d2 && d3 == o.d3 &&
+               scale_bits == o.scale_bits;
     }
 };
 
@@ -47,6 +50,7 @@ struct OpCacheKeyHash {
         mix(static_cast<uint64_t>(k.d1));
         mix(static_cast<uint64_t>(k.d2));
         mix(static_cast<uint64_t>(k.d3));
+        mix(k.scale_bits);
         return static_cast<size_t>(h);
     }
 };
@@ -73,13 +77,19 @@ struct H3_API OpCacheEntry {
 // Thread-safe LRU cache for repeatable aclOpExecutor instances.
 class H3_API OpCache {
 public:
+    using EvictSyncFn = std::function<void(int32_t die_id)>;
+
     explicit OpCache(size_t max_entries = 256);
     ~OpCache();
 
-    // Lookup and promote to MRU. Caller should hold g_opapi_mutex() across lookup + set_*_addr + launch.
+    // Register a callback invoked before any evicted/cleared OpCacheEntry is destroyed
+    // (typically DieContext::sync_compute) to prevent async stream UAF (H2).
+    void set_evict_sync(EvictSyncFn fn);
+
+    // Lookup and promote to MRU. Caller should hold g_die_opapi_mutex(die_id) across lookup + set_*_addr + launch.
     std::shared_ptr<OpCacheEntry> get(const OpCacheKey& key);
 
-    // Insert or replace entry (evicts LRU if over capacity).
+    // Insert or replace entry (synchronizes via evict_sync_ before destroying evicted entries).
     void put(const OpCacheKey& key, std::shared_ptr<OpCacheEntry> entry);
 
     void clear();
@@ -94,6 +104,7 @@ private:
     std::unordered_map<OpCacheKey, std::list<ListItem>::iterator, OpCacheKeyHash> map_;
     uint64_t hits_ = 0;
     uint64_t misses_ = 0;
+    EvictSyncFn evict_sync_;
     mutable std::mutex mu_;
 };
 

@@ -16,12 +16,27 @@
 #include "op_cache.h"
 #include "weight_loader.h"
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace h3 {
+
+enum class VideoVaeLoadMode {
+    Both = 0,
+    EncoderOnly = 1,
+    DecoderOnly = 2,
+};
+
+// Streaming callback receiving finalized RGB24 frames [num_frames, H, W, 3] in [0, 255].
+// Return false to abort decoding early.
+using VideoRgbU8Callback = std::function<bool(const uint8_t* rgb24_frames,
+                                              int64_t num_frames,
+                                              int64_t H, int64_t W)>;
 
 struct VideoVaeEncodeOut {
     std::vector<float> latents; // [B, 24, T_lat, H_lat, W_lat]
@@ -46,11 +61,16 @@ public:
     VideoVae(const VideoVae&) = delete;
     VideoVae& operator=(const VideoVae&) = delete;
 
-    // Load all Video VAE weights from h3_video_vae_nz.h3bin onto `die`.
-    bool load(AclEnv& env, int die, const std::string& h3bin_path);
+    // Load Video VAE weights from h3_video_vae_nz.h3bin onto `die`.
+    // `mode` allows loading only encoder (~0.6 GiB) or only decoder (~2.1 GiB) weights.
+    bool load(AclEnv& env, int die, const std::string& h3bin_path,
+              VideoVaeLoadMode mode = VideoVaeLoadMode::Both);
 
     // Explicitly free all device allocations and close the weight file.
     void unload();
+
+    VideoVaeLoadMode load_mode() const { return load_mode_; }
+    int die() const { return die_; }
 
     // Encode RGB video/image [B, 3, T, H, W] FP32 in [-1, 1] (T >= 1; H,W multiples of 16).
     bool encode(AclEnv& env, int die, const float* x_host,
@@ -61,6 +81,36 @@ public:
     bool decode(AclEnv& env, int die, const float* z_host,
                 int64_t B, int64_t T, int64_t H, int64_t W,
                 VideoVaeDecodeOut& out, double* elapsed_s = nullptr);
+
+    // Streaming single-die decode -> emits finalized RGB24 frame chunks to `cb` without holding
+    // the full [3, T_out, H*16, W*16] float tensor in host RAM.
+    bool decode_stream(AclEnv& env, int die, const float* z_host,
+                       int64_t B, int64_t T, int64_t H, int64_t W,
+                       const VideoRgbU8Callback& cb,
+                       int64_t* out_frames = nullptr,
+                       double* elapsed_s = nullptr);
+
+    // Parallel 2-die temporal-chunk decode into VideoVaeDecodeOut.
+    // Both `vae_die0` and `vae_die1` must be loaded (DecoderOnly or Both) on distinct dies.
+    static bool decode_multi_die(AclEnv& env, VideoVae& vae_die0, VideoVae& vae_die1,
+                                 const float* z_host,
+                                 int64_t B, int64_t T, int64_t H, int64_t W,
+                                 VideoVaeDecodeOut& out,
+                                 std::string* err_out = nullptr,
+                                 double* elapsed_s = nullptr);
+
+    // Parallel 2-die streaming decode -> emits finalized RGB24 chunks directly to `cb`.
+    // Optional `die1_prepare` runs on the Die 1 worker thread before Die 1 joins the dynamic
+    // temporal-chunk queue (e.g., overlapping Die 1 Audio VAE decode + vae_die1.load() while
+    // Die 0 is already decoding Clip 0).
+    static bool decode_multi_die_stream(AclEnv& env, VideoVae& vae_die0, VideoVae& vae_die1,
+                                        const float* z_host,
+                                        int64_t B, int64_t T, int64_t H, int64_t W,
+                                        const VideoRgbU8Callback& cb,
+                                        int64_t* out_frames = nullptr,
+                                        std::string* err_out = nullptr,
+                                        double* elapsed_s = nullptr,
+                                        std::function<void()> die1_prepare = {});
 
     const std::string& last_error() const { return last_err_; }
 
@@ -98,11 +148,24 @@ private:
                                          int64_t T_c, int64_t H, int64_t W,
                                          int64_t f_lo, int64_t f_hi);
 
+    static bool decode_impl(AclEnv& env, VideoVae& v0, VideoVae* v1,
+                            const float* z_host,
+                            int64_t B, int64_t T, int64_t H, int64_t W,
+                            VideoVaeDecodeOut* out_buf,
+                            const VideoRgbU8Callback* stream_cb,
+                            int64_t* out_frames_out,
+                            std::string* err_out,
+                            double* elapsed_s,
+                            std::function<void()> die1_prepare = {});
+
     void* dev_ptr(const std::string& name) const;
     void* dev_conv_t1_ptr(const std::string& name); // cached last-temporal-tap FP16 weight for T==1
     void release_device();
 
     WeightLoader loader_;
+    AclEnv* env_ = nullptr;
+    std::weak_ptr<std::atomic<bool>> env_alive_;
+    VideoVaeLoadMode load_mode_ = VideoVaeLoadMode::Both;
     int die_ = -1;
     std::unordered_map<std::string, void*> dev_;
     std::unordered_map<std::string, void*> dev_conv_t1_;

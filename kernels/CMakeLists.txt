@@ -21,6 +21,8 @@ ascendc_library(h3_kernels SHARED
     h3_bnsd_to_bsnd.cpp
     h3_swiglu_convrot_quant.cpp
     h3_audio_ops.cpp
+    h3_flash_attn2.cpp
+    h3_sage_attn.cpp
 )
 
 ascendc_include_directories(h3_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

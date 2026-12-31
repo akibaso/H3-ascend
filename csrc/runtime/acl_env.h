@@ -1,8 +1,10 @@
 #pragma once
 
 #include <acl/acl.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -13,8 +15,12 @@
 
 namespace h3 {
 
-// Global mutex protecting CANN opapi executor creation / aclSetInputTensorAddr across dual-die threads.
+// Global mutex protecting CANN opapi executor creation (cache miss) across threads.
 H3_API std::mutex& g_opapi_mutex();
+
+// Per-die mutex protecting repeatable executor pointer hot-swap and stream submission (cache hit).
+// Lock ordering rule: always acquire g_die_opapi_mutex(die_id) BEFORE g_opapi_mutex().
+H3_API std::mutex& g_die_opapi_mutex(int die_id);
 
 struct H3_API DieContext {
     int device_id = 0;
@@ -59,11 +65,13 @@ public:
     void memcpy_d2d_async(int die_id, void* dst_dev, const void* src_dev, size_t bytes, aclrtStream stream);
 
     const std::string& last_error() const { return last_err_; }
+    std::weak_ptr<std::atomic<bool>> alive_token() const { return alive_token_; }
 
 private:
     bool initialized_ = false;
     std::vector<DieContext> dies_;
     std::string last_err_;
+    std::shared_ptr<std::atomic<bool>> alive_token_ = std::make_shared<std::atomic<bool>>(false);
 };
 
 // Host helper: exact AdaLN spline table linear interpolation (matches ComfyUI pruned H3).
